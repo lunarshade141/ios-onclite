@@ -24,4 +24,5 @@ cp onclite/shim/out/onclite-boot.img $O/boot-$NAME.img
 # The ramdisk inside must be the payload, byte for byte.
 python3 -I tools/unpack_bootv2.py $O/boot-$NAME.img $O/check-$NAME >/dev/null
 cmp $O/check-$NAME/ramdisk $O/payload-$NAME.bin
-echo "$O/boot-$NAME.img: $(stat -f%z $O/boot-$NAME.img) bytes, boot-args: $ARGS"
+SZ=$(stat -c%s "$O/boot-$NAME.img" 2>/dev/null || stat -f%z "$O/boot-$NAME.img")
+echo "$O/boot-$NAME.img: $SZ bytes, boot-args: $ARGS"

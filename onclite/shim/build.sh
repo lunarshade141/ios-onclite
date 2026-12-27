@@ -9,7 +9,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=../..
 PAYLOAD=$(cd "$OLDPWD" && realpath "${1:?usage: build.sh PAYLOAD}")
-TC=${TC:-$ROOT/.claude/tools/arm-gnu-toolchain-14.2.rel1-darwin-arm64-aarch64-none-elf/bin/aarch64-none-elf-}
+if [ -z "${TC:-}" ]; then
+  if command -v aarch64-none-elf-gcc >/dev/null 2>&1; then
+    TC=aarch64-none-elf-
+  elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    TC=aarch64-linux-gnu-
+  else
+    TC=$ROOT/.claude/tools/arm-gnu-toolchain-14.2.rel1-darwin-arm64-aarch64-none-elf/bin/aarch64-none-elf-
+  fi
+fi
 CC=${TC}gcc
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
 mkdir -p out
@@ -26,7 +34,9 @@ ${TC}objcopy -O binary out/shim.elf out/Image
 size=$(${TC}nm out/shim.elf | awk '$3=="_end"{print $1}')
 truncate -s $((16#$size)) out/Image
 gzip -9 -n -c out/Image > out/Image.gz
-cat out/Image.gz $ROOT/dtb/boot_unpacked/dtb > out/Image.gz-dtb
+DTB=$ROOT/dtb/boot_unpacked/dtb-all
+[ -f "$DTB" ] || DTB=$ROOT/dtb/boot_unpacked/dtb
+cat out/Image.gz "$DTB" > out/Image.gz-dtb
 python3 -I $ROOT/tools/mkbootimg-v1.py --like $ROOT/backup/boot.img --ramdisk-addr ${RDADDR:-0x44000000} \
 	--kernel out/Image.gz-dtb --ramdisk "$PAYLOAD" -o out/onclite-boot.img
 ls -l out/Image out/onclite-boot.img
