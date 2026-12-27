@@ -155,7 +155,7 @@ index 0000000..4087eba
 +#define GPU_ZAP_MDT_OFF         0x00040000u
 +#define GPU_SEC_PTBL_OFF        0x00100000u     /* given to TZ, never touched by the CPU afterwards */
 +#define GPU_SEC_PTBL_MAX        0x00080000u
-+#define ZAP_MEM_PA              0xff100000u     /* onclite: 8 KiB carved out below GPU_MEM_PA */
++#define ZAP_MEM_PA              0x84000000u     /* onclite: inside dtb gpu_region@0 (0x80000000+0x10000000, 4M aligned) */
 +#define ZAP_MEM_SIZE            0x2000u
 +
 +/* a5xx registers, dword offsets (generated a5xx.xml.h) */
