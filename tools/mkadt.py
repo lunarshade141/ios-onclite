@@ -45,6 +45,9 @@ ONC_PHYS_BASE, ONC_MEM_SIZE = 0x92000000, 0x6e000000
 # 720x1520 RGB888 splash.
 ONC_PANEL_SIZE = 0xc00000
 ONC_PANEL_BASE = ONC_PHYS_BASE + ONC_MEM_SIZE - ONC_PANEL_SIZE
+# 3 MiB below /onclite-panel reserved for Adreno 506 (ZAP at 0xff100000,
+# GPU firmware/ringbuffer/scratch at 0xff200000 + 2 MiB; see 0114 patch).
+ONC_GPU_SIZE = 0x300000
 ONC_GICD, ONC_GICD_SIZE = 0x0b000000, 0x1000     # qcom,msm-qgic2
 ONC_GICC, ONC_GICC_SIZE = 0x0b002000, 0x1000
 ONC_VTIMER_INTID = 20                            # DT timer: virtual = PPI 4
@@ -87,7 +90,7 @@ def build(seed=None, qemu=False, highmem=False, onclite=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     if onclite:
-        phys_base, mem_size = ONC_PHYS_BASE, ONC_MEM_SIZE - ONC_PANEL_SIZE
+        phys_base, mem_size = ONC_PHYS_BASE, ONC_MEM_SIZE - ONC_PANEL_SIZE - ONC_GPU_SIZE
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
