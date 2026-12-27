@@ -1,0 +1,251 @@
+diff --git a/iokit/Kernel/arm/VinceGPU.cpp b/iokit/Kernel/arm/VinceGPU.cpp
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -108,14 +108,119 @@
+ #define GPU_BUFFER_MAX (256ull << 20)
+ 
+ struct gpu_buffer {
+-	IOBufferMemoryDescriptor *memory;
++	IOMemoryDescriptor *memory;
+ 	uint8_t *kernel;
+ 	uint64_t address;
+ 	uint64_t size;
+ 	uint32_t flags;
++	bool pooled;
++	IOMemoryMap *kmap;      /* vincecache=1: cacheable kernel mapping for dc civac */
+ };
+ 
+ static IOLock *gGPULock = NULL;
++
++/*
++ * onclite: 192 MiB contiguous GPU buffer pool inside the unused lower DDR bank
++ * (0x40000000..0x849fffff, completely outside XNU's RAM at 0x92000000+0x6d100000).
++ * Every buffer is one contiguous physical piece (no GPU IOMMU).
++ */
++#define GPU_POOL_PA     0x50000000ull
++#define GPU_POOL_SIZE   0x0c000000ull
++#define GPU_POOL_UNIT   4096ull
++#define GPU_POOL_UNITS  (GPU_POOL_SIZE / GPU_POOL_UNIT)
++
++static uint32_t *gPoolBits = NULL;
++
++static void
++gpu_dcache_civac(vm_offset_t addr, uint64_t length)
++{
++	uint64_t line = 64, p = addr & ~(line - 1), end = addr + length;
++	__asm__ volatile("dsb ish" ::: "memory");
++	for (; p < end; p += line) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static bool
++cacheMode(void)
++{
++	static int mode = -1;
++	if (mode < 0) {
++		uint32_t v = 0;
++		mode = (PE_parse_boot_argn("vincecache", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	return mode == 1;
++}
++
++static void
++cacheSync(struct gpu_buffer *b)
++{
++	if (!cacheMode() || !b->pooled || b->memory == NULL) {
++		return;
++	}
++	if (b->kmap == NULL) {
++		b->kmap = b->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache);
++		if (b->kmap == NULL) {
++			IOLog("VinceGPU: no cacheable mapping for %llu bytes\n", b->size);
++			return;
++		}
++	}
++	gpu_dcache_civac((vm_offset_t)b->kmap->getVirtualAddress(), b->size);
++}
++
++static bool
++poolUsed(uint64_t unit)
++{
++	return (gPoolBits[unit / 32] >> (unit % 32)) & 1;
++}
++
++static void
++poolMark(uint64_t unit, bool used)
++{
++	if (used) {
++		gPoolBits[unit / 32] |= 1u << (unit % 32);
++	} else {
++		gPoolBits[unit / 32] &= ~(1u << (unit % 32));
++	}
++}
++
++static uint64_t
++poolAlloc(uint64_t size)
++{
++	uint64_t need = size / GPU_POOL_UNIT, run = 0;
++	if (gPoolBits == NULL) {
++		gPoolBits = (uint32_t *)IOMallocZero(GPU_POOL_UNITS / 8);
++		if (gPoolBits == NULL) {
++			return 0;
++		}
++	}
++	for (uint64_t i = 0; i < GPU_POOL_UNITS; i++) {
++		if (poolUsed(i)) {
++			run = 0;
++		} else if (++run == need) {
++			uint64_t start = i + 1 - need;
++			for (uint64_t j = start; j <= i; j++) {
++				poolMark(j, true);
++			}
++			return GPU_POOL_PA + start * GPU_POOL_UNIT;
++		}
++	}
++	return 0;
++}
++
++static void
++poolFree(uint64_t pa, uint64_t size)
++{
++	if (gPoolBits == NULL || pa < GPU_POOL_PA || pa + size > GPU_POOL_PA + GPU_POOL_SIZE) {
++		return;
++	}
++	uint64_t start = (pa - GPU_POOL_PA) / GPU_POOL_UNIT;
++	uint64_t need = size / GPU_POOL_UNIT;
++	for (uint64_t j = 0; j < need; j++) {
++		poolMark(start + j, false);
++	}
++}
+ 
+ static int64_t
+ millisecondsUntil(const struct msm_timespec *when)
+@@ -251,6 +356,13 @@
+ void
+ VinceGPUUserClient::freeBuffer(struct gpu_buffer *b)
+ {
++	if (b->kmap != NULL) {
++		b->kmap->release();
++		b->kmap = NULL;
++	}
++	if (b->pooled && b->address != 0) {
++		poolFree(b->address, b->size);
++	}
+ 	if (b->memory != NULL) {
+ 		b->memory->release();
+ 		b->memory = NULL;
+@@ -288,7 +400,10 @@
+ {
+ 	uint64_t size = round_page_64(request->size);
+ 	struct gpu_buffer *b = NULL;
+-	IOBufferMemoryDescriptor *memory;
++	IOBufferMemoryDescriptor *bufMem = NULL;
++	IOMemoryDescriptor *memory = NULL;
++	uint64_t pooledPa = 0;
++	bool pooled = false;
+ 
+ 	if (size == 0 || size > GPU_BUFFER_MAX || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+@@ -310,11 +425,38 @@
+ 		return kIOReturnNoMemory;
+ 	}
+ 
+-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(
+-	    kernel_task,
+-	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+-	    (vm_size_t)size,
+-	    PAGE_SIZE);
++	IOLockLock(gGPULock);
++	pooledPa = poolAlloc(size);
++	IOLockUnlock(gGPULock);
++	if (pooledPa != 0) {
++		memory = IOMemoryDescriptor::withPhysicalAddress(
++		    (IOPhysicalAddress)pooledPa, (IOByteCount)size, kIODirectionInOut);
++		if (memory != NULL) {
++			pooled = true;
++		} else {
++			IOLockLock(gGPULock);
++			poolFree(pooledPa, size);
++			IOLockUnlock(gGPULock);
++			pooledPa = 0;
++		}
++	}
++	if (memory == NULL) {
++		bufMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache | kIOMemoryPhysicallyContiguous,
++		    (vm_size_t)size,
++		    0xfffff000ULL);
++		if (bufMem != NULL) {
++			IOByteCount segLen = 0;
++			addr64_t first = bufMem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++			if (first == 0 || segLen < size || first + size > 0x100000000ULL) {
++				bufMem->release();
++				bufMem = NULL;
++			} else {
++				memory = bufMem;
++			}
++		}
++	}
+ 
+ 	if (memory == NULL) {
+ 		return kIOReturnNoMemory;
+@@ -323,10 +465,16 @@
+ 	IOLockLock(gGPULock);
+ 	bzero(b, sizeof(*b));
+ 	b->memory = memory;
+-	b->kernel = (uint8_t *)memory->getBytesNoCopy();
+-	b->address = memory->getPhysicalAddress();
+-	if (b->address == 0) {
+-		b->address = kvtophys((vm_offset_t)b->kernel);
++	b->pooled = pooled;
++	if (pooled) {
++		b->kernel = NULL;
++		b->address = pooledPa;
++	} else {
++		b->kernel = (uint8_t *)bufMem->getBytesNoCopy();
++		b->address = bufMem->getPhysicalAddress();
++		if (b->address == 0) {
++			b->address = kvtophys((vm_offset_t)b->kernel);
++		}
+ 	}
+ 	b->size = size;
+ 	b->flags = request->flags;
+@@ -396,6 +544,12 @@
+ 		words[count++] = cmds[i].size / 4;
+ 	}
+ 
++	for (uint32_t i = 0; i < request->nr_bos; i++) {
++		struct gpu_buffer *bo = buffer(bos[i].handle);
++		if (bo != NULL) {
++			cacheSync(bo);
++		}
++	}
+ 	request->fence = vince_gpu_submit(addresses, words, count);
+ 	IOLockUnlock(gGPULock);
+ 
+@@ -424,7 +578,7 @@
+ 	if (b != NULL && b->memory != NULL) {
+ 		b->memory->retain();
+ 		*memory = b->memory;
+-		*options = 0;
++		*options = b->pooled ? (cacheMode() ? kIOMapCopybackCache : kIOMapWriteCombineCache) : 0;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
+@@ -480,6 +634,13 @@
+ 		patience = millisecondsUntil(&r.cpuPrep.timeout);
+ 		if (!gpuWait(vince_gpu_last(), patience)) {
+ 			ret = kIOReturnBusy;
++		} else if (cacheMode() && (r.cpuPrep.op & 1 /* MSM_PREP_READ */)) {
++			IOLockLock(gGPULock);
++			b = buffer(r.cpuPrep.handle);
++			if (b != NULL) {
++				cacheSync(b);
++			}
++			IOLockUnlock(gGPULock);
+ 		}
+ 		break;
+ 	case kMsmGemSubmit:
