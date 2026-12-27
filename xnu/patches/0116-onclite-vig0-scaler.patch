@@ -1,0 +1,79 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -165,5 +165,9 @@ public:
+ 	uint8_t       fByteComp[3];   /* per byte: 0 = G, 1 = B, 2 = R (MDP5 unpack) */
+ 	uint32_t     *fMapX, *fMapY;  /* panel pixel -> canvas pixel */
++	volatile uint32_t *fZVig;     /* MDP5 VIG0 (0x01a05000) when onclitezero=1 */
++	volatile uint32_t *fZCtl;     /* MDP5 CTL0 (0x01a02000) when onclitezero=1 */
++	bool          fZeroOn;
++	bool          fZeroProg;
+ 	bool panelSetup(void);
+ 	void panelCopy(void);
+ 	bool dsiSend(uint8_t dtype, uint8_t cmd, uint8_t param);
+@@ -285,14 +289,65 @@ AppleCLCD::panelSetup(void)
+ 	}
+ 	IOLog("ONCLITE FB: canvas %ux%u at 0x%llx -> panel %ux%u at 0x%llx (%ux%u at %u,%u)\n",
+ 	    fWidth, fHeight, fPhys, fPanelW, fPanelH, fPanelPhys, fOutW, fOutH, fOutX, fOutY);
++	{
++		uint32_t zero = 0;
++		fZVig = NULL;
++		fZCtl = NULL;
++		fZeroOn = false;
++		fZeroProg = false;
++		(void)PE_parse_boot_argn("onclitezero", &zero, sizeof(zero));
++		if (zero != 0) {
++			fZVig = (volatile uint32_t *)ml_io_map(0x01a05000UL, 0x1000UL);
++			fZCtl = (volatile uint32_t *)ml_io_map(0x01a02000UL, 0x1000UL);
++			if (fZVig != NULL && fZCtl != NULL && fZCtl[0] == 0x200u) {
++				fZeroOn = true;
++				IOLog("ONCLITE FB: onclitezero=1 enabled (VIG0 hw scaler, CTL0=0x%x)\n", fZCtl[0]);
++			} else {
++				IOLog("ONCLITE FB: onclitezero refused (CTL0=0x%x)\n", fZCtl != NULL ? fZCtl[0] : 0);
++			}
++		}
++	}
+ 	return true;
+ }
+ 
+ /* Scale and convert the BGRA canvas (memory B, G, R, A) into the panel. */
+ void
+ AppleCLCD::panelCopy(void)
+ {
+ 	if (fPanel == 0 || fPixels == 0) {
+ 		return;
+ 	}
++	if (fZeroOn && fZVig != NULL && fZCtl != NULL) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (!fZeroProg) {
++			uint32_t w = fWidth, h = fHeight;
++			fZVig[0x00 / 4] = (h << 16) | w;                            /* SRC_SIZE */
++			fZVig[0x04 / 4] = (h << 16) | w;                            /* SRC_IMG_SIZE */
++			fZVig[0x08 / 4] = 0;                                        /* SRC_XY */
++			fZVig[0x0c / 4] = (fOutH << 16) | fOutW;                    /* OUT_SIZE */
++			fZVig[0x10 / 4] = (fOutY << 16) | fOutX;                    /* OUT_XY */
++			fZVig[0x24 / 4] = fRowBytes;                                /* SRC_STRIDE_A */
++			fZVig[0x30 / 4] = 0x36ffu;                                  /* BGRA8888, no alpha blend */
++			fZVig[0x34 / 4] = 0x03020001u;                              /* UNPACK: B, G, R, A */
++			fZVig[0x38 / 4] = 0x80000000u;                              /* OP_MODE: SW pixel ext */
++			for (uint32_t i = 0; i < 3; i++) {
++				fZVig[(0x100 + 0x10 * i) / 4] = 0x10000u;
++				fZVig[(0x104 + 0x10 * i) / 4] = 0x10000u;
++				fZVig[(0x108 + 0x10 * i) / 4] = ((h + 1) << 16) | (w + 1);
++			}
++			fZVig[0x210 / 4] = (uint32_t)(((uint64_t)1 << 21) * w / fOutW);
++			fZVig[0x214 / 4] = (uint32_t)(((uint64_t)1 << 21) * h / fOutH);
++			fZVig[0x218 / 4] = fZVig[0x210 / 4];
++			fZVig[0x21c / 4] = fZVig[0x214 / 4];
++			fZVig[0x204 / 4] = 0x3u | (2u << 8) | (2u << 10) | (2u << 16) | (2u << 18);
++			fZVig[0x14 / 4] = (uint32_t)fPhys;                          /* SRC0_ADDR */
++			fZCtl[0] = 0x1u;                                            /* base layer = VIG0 */
++			__asm__ volatile("dsb sy" ::: "memory");
++			fZCtl[0x18 / 4] = 0x20000u | (1u << 0) | (1u << 3) | (1u << 6);
++			fZeroProg = true;
++			IOLog("ONCLITE FB: VIG0 active at 0x%llx (%ux%u -> %ux%u at %u,%u), CTL0=0x%x\n",
++			    fPhys, w, h, fOutW, fOutH, fOutX, fOutY, fZCtl[0]);
++		}
++		return;
++	}
+ 	/* Cost of the CPU scale+convert, logged every 200 copies (lag hunt). */
