@@ -1,0 +1,86 @@
+workflows:
+  xnu-onclite:
+    name: XNU onclite
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.0
+      vars:
+        MACOS_VERSION: "13.5"
+        KERNEL_CONFIG: DEVELOPMENT
+        MACHINE_CONFIG: ONCLITE
+        DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+        DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+
+    scripts:
+      - name: Fetch build script
+        script: |
+          set -e
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+          # libfirehose_kernel must not use LSE atomics on Kryo 250
+          python3 - <<'PY'
+          import re
+          p = 'dxb/build.sh'
+          s = open(p).read()
+          anchor = re.search(r'\n(\s*)sed -i \'\' \'s\|\$\(SDKROOT\)/usr/local/include\|[^\n]*libfirehose_kernel\.xcconfig"\n', s)
+          assert anchor, 'libfirehose_kernel xcconfig sed not found in build.sh'
+          line = (anchor.group(1) + 'printf \'%s\\n\' \'OTHER_CFLAGS[arch=arm64] = -mkernel -nostdinc -Wno-packed -mcpu=cortex-a73\''
+                  ' >> "${SRCROOT}/xcodeconfig/libfirehose_kernel.xcconfig"\n')
+          s = s[:anchor.end()] + line.lstrip('\n') + s[anchor.end():]
+          open(p, 'w').write(s)
+          PY
+          grep -n 'cortex-a73' dxb/build.sh
+          ls dxb/patches
+
+      - name: Deps
+        script: |
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          for pkg in jq bash cmake ninja; do
+            brew list "$pkg" >/dev/null 2>&1 || command -v "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          # make sure a modern bash is available for build.sh
+          brew list bash >/dev/null 2>&1 || brew install bash
+          sudo mkdir -p /usr/local/bin
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nif [ "$1" = "log" ]; then shift; fi\necho "$*"\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
+          if ! command -v xcodes >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+            sudo chmod +x /usr/local/bin/xcodes
+          fi
+          sw_vers
+          xcodebuild -version
+          xcrun --find iig
+
+      - name: Build
+        script: |
+          cd dxb
+          MAKEFLAGS=-k bash build.sh
+
+      - name: Collect and ISA check
+        script: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+          k=out/kernel.development.onclite
+          [ -f "$k" ] || { echo "kernel was not built"; exit 1; }
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS)
+          xcrun objdump -d --no-show-raw-insn "$k" | awk '
+            /^[0-9a-f]+ </ { fn = $2; next }
+            $2 ~ /^(cas[abhlp]*|ld(add|clr|eor|set|smax|smin|umax|umin)[alhb]*|st(add|clr|eor|set|smax|smin|umax|umin)[lhb]*|swp[alhb]*|ldapr[bh]?|pac[a-z0-9]*|aut[a-z0-9]*|retaa|retab|braa|blraa)$/ { print fn, $2 }
+          ' | sort | uniq -c > out/isa-check.txt
+          cat out/isa-check.txt
+          echo "functions with ARMv8.1+ instructions: $(grep -vc '<K256>' out/isa-check.txt || true)"
+
+    artifacts:
+      - out/kernel.development.onclite
+      - out/SHA256SUMS
+      - out/isa-check.txt
