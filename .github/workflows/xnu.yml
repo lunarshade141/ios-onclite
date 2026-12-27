@@ -20,7 +20,7 @@ on:
         default: onclite
       runner:
         description: macOS runner image (prefers Xcode 15, falls back to oldest Xcode 16)
-        default: macos-15
+        default: macos-15-intel
   push:
     # onclite-ci: the Redmi 7 port builds MACHINE_CONFIG=ONCLITE (main stays SWEET)
     branches: [main, onclite-ci]
@@ -45,7 +45,7 @@ jobs:
   build:
     # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +91,23 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          missing=""
+          for pkg in jq bash cmake ninja; do
+            command -v "$pkg" >/dev/null 2>&1 || missing="$missing $pkg"
+          done
+          if [ -n "$missing" ]; then
+            echo "Installing missing packages:$missing"
+            brew install $missing
+          else
+            echo "All required packages already installed"
+          fi
+          # Stub gum if absent so Homebrew doesn't spend 15+ min building Go/gum on Intel
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nif [ "$1" = "log" ]; then shift; fi\necho "$*"\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
