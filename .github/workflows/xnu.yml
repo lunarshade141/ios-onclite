@@ -55,18 +55,9 @@ jobs:
           git init -q dxb
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
-          if [ "$MACHINE_CONFIG" = ONCLITE ]; then
-            # The ONCLITE kernel is a source tree (Apple xnu-8796.141.3 + the port's
-            # commits): build.sh uses an existing dxb/xnu instead of cloning Apple's,
-            # and still applies its own build-environment patches on top.
-            git clone -q --depth 1 --branch "$KERNEL_REF" "$KERNEL_REPO" dxb/xnu ||
-              { git init -q dxb/xnu && git -C dxb/xnu fetch -q --depth 1 "$KERNEL_REPO" "$KERNEL_REF" &&
-                git -C dxb/xnu checkout -q FETCH_HEAD; }
-            echo "kernel source: $KERNEL_REPO @ $(git -C dxb/xnu rev-parse HEAD)"
-          else
-            # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
-            cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
-          fi
+          # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
+          # (crsvt/xnu-android-kernel is unavailable/404, so always build from Apple xnu + xnu/patches/)
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
           # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
