@@ -147,7 +147,7 @@ index 0000000..4087eba
 + * The GPU SMMU stays in the bypass TZ leaves after restore_sec_cfg, so GPU addresses are physical addresses.
 + */
 +#define GPU_MEM_PA              0xff200000u     /* onclite: 2 MiB carved out below /onclite-panel */
-+#define GPU_MEM_SIZE            0x00200000u
++#define GPU_MEM_MAP_SIZE        0x00050000u     /* CPU only touches PM4/PFP/RB/scratch/ZAP MDT (saves 1.7 MiB io_map vs RPM SMEM) */
 +#define GPU_PM4_OFF             0x00000000u
 +#define GPU_PFP_OFF             0x00010000u
 +#define GPU_RB_OFF              0x00020000u     /* 32 KiB ring */
@@ -737,7 +737,7 @@ index 0000000..4087eba
 +	printf("adreno: step 8: loading PM4 (%u B) / PFP (%u B) and the ring at PA %#x\n",
 +	    a530_pm4_fw_size, a530_pfp_fw_size, GPU_MEM_PA);
 +	if (!gmem_va) {
-+		gmem_va = ml_io_map(GPU_MEM_PA, GPU_MEM_SIZE);
++		gmem_va = ml_io_map(GPU_MEM_PA, GPU_MEM_MAP_SIZE);
 +		if (!gmem_va) {
 +			printf("adreno: step 8: FAILED to map GPU memory\n");
 +			return false;
