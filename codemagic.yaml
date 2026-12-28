@@ -84,3 +84,31 @@ workflows:
       - out/kernel.development.onclite
       - out/SHA256SUMS
       - out/isa-check.txt
+
+  mesa-onclite:
+    name: Mesa Freedreno + EAGL (onclite)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.0
+    scripts:
+      - name: Tools
+        script: |
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          for pkg in meson ninja bison flex pkg-config; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          xcrun --sdk iphoneos --show-sdk-path
+      - name: Build Mesa Freedreno + OSMesa + gputest
+        script: |
+          bash userland/mesa/mk-mesa-ci.sh
+      - name: Build EAGL + backboardd GPU shim
+        script: |
+          bash userland/gpu/mk-topaz-ci.sh
+    artifacts:
+      - build-mesa/out/*
+      - build-topaz/out/*
+      - build-mesa/meson-setup.log
+      - build-mesa/ninja.log
