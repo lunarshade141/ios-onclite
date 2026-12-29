@@ -59,7 +59,7 @@ diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
 +	volatile uint32_t *f = (volatile uint32_t *)(gmem_va + GPU_SCRATCH_OFF + 0x24u);
 +
 +	*status = 0;
-+	if (!gpu_ready || count == 0 || count > 16384) {
++	if (!gpu_ready || count == 0 || count > 16300) {
 +		*status = EINVAL;
 +		return 0;
 +	}
@@ -150,8 +150,8 @@ new file mode 100644
 +#define LAV_BUFFERS     256
 +#define LAV_BUFFER_MAX  (16ull << 20)
 +#define LAV_SUBMIT_MAX  65536u
-+#define LAV_POOL_CHUNKS      4u
-+#define LAV_POOL_CHUNK_BYTES 0x02000000ull   /* 32 MiB per chunk, up to 128 MiB total */
++#define LAV_POOL_CHUNKS      8u
++#define LAV_POOL_CHUNK_BYTES 0x02000000ull   /* 32 MiB per chunk, up to 256 MiB total */
 +#define LAV_POOL_UNIT        4096ull
 +
 +struct lav_pool_chunk {

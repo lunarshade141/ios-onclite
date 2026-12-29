@@ -1,7 +1,7 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+@@ -108,7 +108,8 @@ bsd/dev/sweet_ufs.c			standard
  bsd/dev/onclite_emmc.c			standard
  bsd/dev/onclite_touch.c			standard
  bsd/dev/onclite_keys.c			standard
@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..4087eba
 --- /dev/null
 +++ b/bsd/dev/vince_adreno.c
-@@ -0,0 +1,1127 @@
+@@ -0,0 +1,1133 @@
 +/*
 + * Xiaomi Redmi 5 Plus (vince) Adreno 506 GPU bringup driver.
 + * Adapted from patch 0181-vince-adreno-506-bringup of
@@ -150,7 +150,7 @@ index 0000000..4087eba
 +#define GPU_MEM_MAP_SIZE        0x00050000u     /* CPU only touches PM4/PFP/RB/scratch/ZAP MDT (saves 1.7 MiB io_map vs RPM SMEM) */
 +#define GPU_PM4_OFF             0x00000000u
 +#define GPU_PFP_OFF             0x00010000u
-+#define GPU_RB_OFF              0x00020000u     /* 32 KiB ring */
++#define GPU_RB_OFF              0x00020000u     /* 64 KiB ring (16384 dwords; fits 8192-word batch + wrapper) */
 +#define GPU_SCRATCH_OFF         0x00030000u
 +#define GPU_ZAP_MDT_OFF         0x00040000u
 +#define GPU_SEC_PTBL_OFF        0x00100000u     /* given to TZ, never touched by the CPU afterwards */
@@ -627,7 +627,7 @@ index 0000000..4087eba
 +rb_emit(uint32_t v)
 +{
 +	gmem_w32(GPU_RB_OFF + rb_wptr * 4u, v);
-+	rb_wptr = (rb_wptr + 1) % 8192;
++	rb_wptr = (rb_wptr + 1) % 16384;
 +}
 +
 +/* publish WPTR and wait for the CP to consume everything (a5xx_flush + adreno_idle) */
@@ -638,11 +638,17 @@ index 0000000..4087eba
 +
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	gw(A5_CP_RB_WPTR, rb_wptr);
-+	for (i = 0; i < 200; i++) {
++	for (i = 0; i < 100; i++) {
 +		if (gr(A5_CP_RB_RPTR) == rb_wptr) {
 +			return true;
 +		}
-+		delay(1000);
++		delay(10);
++	}
++	for (i = 0; i < 100000; i++) {
++		if (gr(A5_CP_RB_RPTR) == rb_wptr) {
++			return true;
++		}
++		delay(100);
 +	}
 +	printf("adreno: %s NOT consumed: RPTR=%u WPTR=%u RBBM_STATUS=%#x INT0=%#x CP_HW_FAULT=%#x CP_INT=%#x PROT=%#x\n",
 +	    what, gr(A5_CP_RB_RPTR), rb_wptr, gr(A5_RBBM_STATUS), gr(A5_RBBM_INT_0_STATUS), gr(A5_CP_HW_FAULT),
@@ -750,7 +756,7 @@ index 0000000..4087eba
 +		printf("adreno: step 8: microcode readback mismatch\n");
 +		return false;
 +	}
-+	for (i = 0; i < 0x1000u; i += 4) {
++	for (i = 0; i < 0x10000u; i += 4) {
 +		gmem_w32(GPU_RB_OFF + i, 0);
 +	}
 +	gmem_w32(GPU_SCRATCH_OFF, 0xdeaddeadu);
@@ -763,7 +769,7 @@ index 0000000..4087eba
 +	gw(A5_CP_PFP_INSTR_BASE_HI, 0);
 +	gw(A5_CP_RB_BASE, GPU_MEM_PA + GPU_RB_OFF);
 +	gw(A5_CP_RB_BASE_HI, 0);
-+	gw(A5_CP_RB_CNTL, 12u | (2u << 8) | 0x08000000u);   /* BUFSZ log2(32K/8), BLKSZ log2(32/8), NO_UPDATE */
++	gw(A5_CP_RB_CNTL, 13u | (2u << 8) | 0x08000000u);   /* BUFSZ log2(64K/8), BLKSZ log2(32/8), NO_UPDATE */
 +	gw(A5_CP_RB_WPTR, 0);
 +	gw(A5_RBBM_INT_0_MASK, A5XX_INT_MASK);
 +	__asm__ volatile("dsb sy" ::: "memory");
