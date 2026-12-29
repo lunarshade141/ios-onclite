@@ -59,7 +59,7 @@ diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
 +	volatile uint32_t *f = (volatile uint32_t *)(gmem_va + GPU_SCRATCH_OFF + 0x24u);
 +
 +	*status = 0;
-+	if (!gpu_ready || count == 0 || count > 4096) {
++	if (!gpu_ready || count == 0 || count > 16384) {
 +		*status = EINVAL;
 +		return 0;
 +	}
@@ -140,7 +140,7 @@ new file mode 100644
 +
 +#define LAV_BUFFERS     256
 +#define LAV_BUFFER_MAX  (16ull << 20)
-+#define LAV_SUBMIT_MAX  16384u
++#define LAV_SUBMIT_MAX  65536u
 +#define LAV_POOL_PA     0x5c000000ull
 +#define LAV_POOL_SIZE   0x08000000ull   /* 128 MiB, below 4 GB, outside XNU RAM */
 +#define LAV_POOL_UNIT   4096ull
@@ -313,7 +313,7 @@ new file mode 100644
 +	if (type >= 1 && type <= LAV_BUFFERS && fMemory[type - 1] != NULL) {
 +		fMemory[type - 1]->retain();
 +		*memory = fMemory[type - 1];
-+		*options = fCached[type - 1] ? kIOMapCopybackCache : kIOMapWriteCombineCache;
++		*options = kIOMapCopybackCache; /* avoids SIGBUS/dc zva fault on pool memory */
 +		ret = kIOReturnSuccess;
 +	}
 +	IOLockUnlock(gLavLock);
