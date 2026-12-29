@@ -104,7 +104,7 @@ diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LavenderGPU.cpp
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,641 @@
 +/*
 + * LavenderGPU: IOKit service for LavenderMetal.bundle (native Metal on Adreno 506).
 + * Backed by the verified 11/11 onclite Adreno 506 bring-up in bsd/dev/vince_adreno.c.
@@ -137,6 +137,7 @@ new file mode 100644
 +	kLavSubmit      = 3,
 +	kLavSubmitBuf   = 4,
 +	kLavMetal       = 5,
++	kLavSegs        = 6,
 +};
 +
 +#define LAV_BUFFERS     256
@@ -316,6 +317,7 @@ new file mode 100644
 +	IOReturn bufferFree(uint32_t handle);
 +	IOReturn submit(IOExternalMethodArguments *args, struct lav_submit_out *out);
 +	IOReturn submitBuf(const struct lav_submit_buf *req, struct lav_submit_out *out);
++	IOReturn segs(IOExternalMethodArguments *args);
 +	IOReturn run(uint32_t *words, size_t size, struct lav_submit_out *out);
 +
 +public:
@@ -546,6 +548,68 @@ new file mode 100644
 +}
 +
 +IOReturn
++LavenderGPUUserClient::segs(IOExternalMethodArguments *args)
++{
++	if (args->structureInput == NULL || args->structureInputSize < 16 ||
++	    args->structureOutput == NULL || args->structureOutputSize < 3 * sizeof(uint64_t)) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t in[2];
++	memcpy(in, args->structureInput, sizeof(in));
++	uint64_t va = in[0], len = in[1];
++	if (va == 0 || len == 0 || len > (16ull << 20)) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t *o = (uint64_t *)args->structureOutput;
++	size_t maxOut = args->structureOutputSize / sizeof(uint64_t);
++	size_t maxRuns = maxOut > 3 ? (maxOut - 3) / 2 : 0;
++	if (maxRuns == 0) {
++		return kIOReturnBadArgument;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, len, kIODirectionInOut, fTask);
++	if (md == NULL) {
++		return kIOReturnVMError;
++	}
++	IOReturn ret = md->prepare(kIODirectionInOut);
++	if (ret != kIOReturnSuccess) {
++		md->release();
++		return ret;
++	}
++	uint64_t off = 0, nr = 0, longest = 0;
++	while (off < len && nr < maxRuns) {
++		IOByteCount seglen = 0;
++		addr64_t pa = md->getPhysicalSegment(off, &seglen, kIOMemoryMapperNone);
++		if (pa == 0 || seglen == 0) {
++			break;
++		}
++		if (seglen > len - off) {
++			seglen = (IOByteCount)(len - off);
++		}
++		if (nr != 0 && o[3 + 2 * (nr - 1)] + o[4 + 2 * (nr - 1)] == pa) {
++			o[4 + 2 * (nr - 1)] += seglen;
++			if (o[4 + 2 * (nr - 1)] > longest) {
++				longest = o[4 + 2 * (nr - 1)];
++			}
++		} else {
++			o[3 + 2 * nr] = pa;
++			o[4 + 2 * nr] = seglen;
++			if (seglen > longest) {
++				longest = seglen;
++			}
++			nr++;
++		}
++		off += seglen;
++	}
++	md->complete(kIODirectionInOut);
++	md->release();
++	o[0] = nr;
++	o[1] = longest;
++	o[2] = off;
++	args->structureOutputSize = (uint32_t)((3 + 2 * nr) * sizeof(uint64_t));
++	return (nr != 0 && off == len) ? kIOReturnSuccess : kIOReturnNoSpace;
++}
++
++IOReturn
 +LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 +    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
 +{
@@ -606,6 +670,8 @@ new file mode 100644
 +		}
 +		ret = lavMetalSet(*(const uint32_t *)args->structureInput);
 +		break;
++	case kLavSegs:
++		return segs(args);
 +	default:
 +		return kIOReturnUnsupported;
 +	}

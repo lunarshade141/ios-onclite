@@ -18,11 +18,11 @@ lav5_exp(void)
 
 	if (v < 0) {
 		FILE * f = fopen("/var/tmp/lavexp", "r");
-		int x = 0;
+		int x = 96; /* default on onclite: bit 32 (write-back big tex) | bit 64 (diff-only row sync) */
 
 		if (f != NULL) {
 			if (fscanf(f, "%d", &x) != 1) {
-				x = 0;
+				x = 96;
 			}
 			fclose(f);
 		}
