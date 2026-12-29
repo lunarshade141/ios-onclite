@@ -104,7 +104,7 @@ diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LavenderGPU.cpp
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,500 @@
 +/*
 + * LavenderGPU: IOKit service for LavenderMetal.bundle (native Metal on Adreno 506).
 + * Backed by the verified 11/11 onclite Adreno 506 bring-up in bsd/dev/vince_adreno.c.
@@ -333,30 +333,19 @@ new file mode 100644
 +	if (req->size == 0 || size > LAV_BUFFER_MAX) {
 +		return kIOReturnBadArgument;
 +	}
-+	IOLockLock(gLavLock);
-+	pa = lavPoolTake(size);
-+	IOLockUnlock(gLavLock);
-+	if (pa != 0) {
-+		memory = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)size, kIODirectionInOut);
-+		if (memory != NULL) {
-+			pooled = true;
-+		} else {
-+			IOLockLock(gLavLock);
-+			lavPoolGive(pa, size);
-+			IOLockUnlock(gLavLock);
-+			pa = 0;
-+		}
-+	}
-+	if (memory == NULL) {
++	/* Allocate real XNU-owned contiguous RAM below 4 GB (avoids SIGBUS on withPhysicalAddress IO mappings) */
++	(void)pooled;
++	{
 +		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 +		    kernel_task,
-+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | (cached ? kIOMapCopybackCache : kIOMapWriteCombineCache),
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache,
 +		    round_page_64(size),
 +		    0x00000000FFFFF000ULL);
 +		if (bmd != NULL) {
 +			IOByteCount seg = 0;
 +			addr64_t first = bmd->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
 +			if (first != 0 && seg >= size && first + size <= 0x100000000ULL) {
++				bzero(bmd->getBytesNoCopy(), size);
 +				memory = bmd;
 +				pa = first;
 +			} else {
