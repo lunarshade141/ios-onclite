@@ -1,0 +1,629 @@
+diff --git a/bsd/dev/vince_adreno.c b/bsd/dev/vince_adreno.c
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -43,6 +43,7 @@
+ extern vm_offset_t kvtophys(vm_offset_t va);
+ void vince_adreno_init(void);
+ extern void VinceGPUStart(void);
++extern void LavenderGPUStart(void);
+ 
+ /* ---- Register Bases ---- */
+ #define GCC_BASE_PA             0x01800000u
+@@ -1023,6 +1024,7 @@
+ 		printf("adreno: step 11: Adreno 506 command processor is up (ring at PA %#x)\n", GPU_MEM_PA + GPU_RB_OFF);
+ 		gpu_ready = true;
+ 		VinceGPUStart();
++		LavenderGPUStart();
+ 	}
+ 	return got == 0xc0ffee02u;
+ }
+@@ -1124,4 +1126,82 @@
+ 	}
+ }
+ 
++
++/* ---- LavenderGPU (native Metal plug-in) service hooks ---- */
++
++static uint32_t lav_svc_seq = 0;
++
++static inline uint32_t
++lav_odd_parity(uint32_t v)
++{
++	v ^= v >> 16;
++	v ^= v >> 8;
++	v ^= v >> 4;
++	return (0x9669u >> (v & 0xfu)) & 1u;
++}
++
++static inline uint32_t
++lav_pkt4(uint32_t reg, uint32_t cnt)
++{
++	return 0x40000000u | (cnt & 0x7fu) | (lav_odd_parity(cnt) << 7) |
++	    ((reg & 0x3ffffu) << 8) | (lav_odd_parity(reg) << 27);
++}
++
++int lavender_gpu_service_ready(void);
++uint32_t lavender_gpu_service_submit(const uint32_t *dwords, uint32_t count, int *status);
++
++int
++lavender_gpu_service_ready(void)
++{
++	return gpu_ready ? 1 : 0;
++}
++
++uint32_t
++lavender_gpu_service_submit(const uint32_t *dwords, uint32_t count, int *status)
++{
++	uint32_t seq, i;
++	uint32_t fence_pa = GPU_MEM_PA + GPU_SCRATCH_OFF + 0x24u;
++	volatile uint32_t *f = (volatile uint32_t *)(gmem_va + GPU_SCRATCH_OFF + 0x24u);
++
++	*status = 0;
++	if (!gpu_ready || count == 0 || count > 4096) {
++		*status = EINVAL;
++		return 0;
++	}
++	seq = ++lav_svc_seq;
++	*f = 0;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (i = 0; i < count; i++) {
++		rb_emit(dwords[i]);
++	}
++	rb_emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	rb_emit(lav_pkt4(0x0e91u, 5));     /* R_UCHE_INVALIDATE_MIN */
++	rb_emit(0);
++	rb_emit(0);
++	rb_emit(0);
++	rb_emit(0);
++	rb_emit(0x12u);
++	rb_emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	rb_emit(pkt7(CP_MEM_WRITE, 3));
++	rb_emit(fence_pa);
++	rb_emit(0);
++	rb_emit(seq);
++	rb_emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	if (!rb_flush("LAV_SUBMIT")) {
++		*status = EIO;
++		return 0;
++	}
++	for (i = 0; i < 40000; i++) {      /* up to ~2 s, fast 50 us polling */
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (*f == seq) {
++			return seq;
++		}
++		delay(50);
++	}
++	printf("LavenderGPU: submit timeout (seq %u got %#x RPTR=%u STATUS=%#x)\n",
++	    seq, *f, gr(A5_CP_RB_RPTR), gr(A5_RBBM_STATUS));
++	*status = ETIMEDOUT;
++	return 0;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_ONCLITE */
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -0,0 +1,511 @@
++/*
++ * LavenderGPU: IOKit service for LavenderMetal.bundle (native Metal on Adreno 506).
++ * Backed by the verified 11/11 onclite Adreno 506 bring-up in bsd/dev/vince_adreno.c.
++ * Uses a 128 MiB contiguous buffer pool at 0x5c000000 (unused lower DDR bank, < 4 GB).
++ */
++#if defined(ARM64_BOARD_CONFIG_ONCLITE)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_param.h>
++#include <sys/systm.h>
++
++extern "C" {
++int lavender_gpu_service_ready(void);
++uint32_t lavender_gpu_service_submit(const uint32_t *dwords, uint32_t count, int *status);
++void LavenderGPUStart(void);
++}
++
++enum {
++	kLavInfo        = 0,
++	kLavBufNew      = 1,
++	kLavBufFree     = 2,
++	kLavSubmit      = 3,
++	kLavSubmitBuf   = 4,
++	kLavMetal       = 5,
++};
++
++#define LAV_BUFFERS     256
++#define LAV_BUFFER_MAX  (16ull << 20)
++#define LAV_SUBMIT_MAX  16384u
++#define LAV_POOL_PA     0x5c000000ull
++#define LAV_POOL_SIZE   0x08000000ull   /* 128 MiB, below 4 GB, outside XNU RAM */
++#define LAV_POOL_UNIT   4096ull
++#define LAV_POOL_UNITS  (LAV_POOL_SIZE / LAV_POOL_UNIT)
++
++struct lav_info { uint32_t version, ready, submits, last_fence; };
++struct lav_buf_new { uint64_t size; uint32_t handle, pad; uint64_t address; };
++struct lav_buf_free { uint32_t handle, pad; };
++struct lav_submit_out { uint32_t fence, status; };
++struct lav_submit_buf { uint32_t handle, offset, dwords, pad; };
++
++static IOLock *gLavLock = NULL;
++static uint32_t gLavSubmits = 0;
++static uint32_t gLavLast = 0;
++static uint32_t *gLavPoolBits = NULL;
++static IOService *gLavAccel = NULL;
++
++static bool
++lavBitGet(uint64_t i)
++{
++	return (gLavPoolBits[i / 32] >> (i % 32)) & 1;
++}
++
++static void
++lavBitSet(uint64_t i, bool used)
++{
++	if (used) {
++		gLavPoolBits[i / 32] |= 1u << (i % 32);
++	} else {
++		gLavPoolBits[i / 32] &= ~(1u << (i % 32));
++	}
++}
++
++static uint64_t
++lavPoolTake(uint64_t size)
++{
++	uint64_t need = size / LAV_POOL_UNIT, run = 0;
++	if (gLavPoolBits == NULL) {
++		gLavPoolBits = (uint32_t *)IOMallocZero(LAV_POOL_UNITS / 8);
++		if (gLavPoolBits == NULL) {
++			return 0;
++		}
++	}
++	for (uint64_t i = 0; i < LAV_POOL_UNITS; i++) {
++		if (lavBitGet(i)) {
++			run = 0;
++		} else if (++run == need) {
++			uint64_t start = i + 1 - need;
++			for (uint64_t j = start; j <= i; j++) {
++				lavBitSet(j, true);
++			}
++			return LAV_POOL_PA + start * LAV_POOL_UNIT;
++		}
++	}
++	return 0;
++}
++
++static void
++lavPoolGive(uint64_t pa, uint64_t size)
++{
++	if (gLavPoolBits == NULL || pa < LAV_POOL_PA || pa + size > LAV_POOL_PA + LAV_POOL_SIZE) {
++		return;
++	}
++	uint64_t start = (pa - LAV_POOL_PA) / LAV_POOL_UNIT;
++	uint64_t need = size / LAV_POOL_UNIT;
++	for (uint64_t j = 0; j < need; j++) {
++		lavBitSet(start + j, false);
++	}
++}
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++static IOReturn
++lavMetalSet(uint32_t on)
++{
++	if (gLavAccel == NULL) {
++		OSDictionary *match = IOService::serviceMatching("IOAcceleratorES");
++		gLavAccel = match != NULL ? IOService::copyMatchingService(match) : NULL;
++		if (match != NULL) {
++			match->release();
++		}
++	}
++	if (gLavAccel == NULL) {
++		IOService *provider = IOService::getPlatform();
++		gLavAccel = OSTypeAlloc(IOAcceleratorES);
++		if (gLavAccel != NULL && provider != NULL && gLavAccel->init() && gLavAccel->attach(provider)) {
++			gLavAccel->start(provider);
++			gLavAccel->registerService();
++		} else {
++			OSSafeReleaseNULL(gLavAccel);
++			return kIOReturnNoResources;
++		}
++	}
++	if (on) {
++		gLavAccel->setProperty("MetalPluginName", "LavenderMetal");
++		gLavAccel->setProperty("MetalPluginClassName", "LavenderMetalDevice");
++	} else {
++		gLavAccel->removeProperty("MetalPluginName");
++		gLavAccel->removeProperty("MetalPluginClassName");
++	}
++	IOLog("LavenderGPU: Metal plug-in properties %s on IOAcceleratorES\n", on ? "set" : "removed");
++	return kIOReturnSuccess;
++}
++
++class LavenderGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(LavenderGPUUserClient);
++	task_t               fTask;
++	IOMemoryDescriptor  *fMemory[LAV_BUFFERS];
++	uint64_t             fAddress[LAV_BUFFERS];
++	uint64_t             fSize[LAV_BUFFERS];
++	bool                 fPooled[LAV_BUFFERS];
++	bool                 fCached[LAV_BUFFERS];
++
++	IOReturn bufferNew(struct lav_buf_new *req);
++	IOReturn bufferFree(uint32_t handle);
++	IOReturn submit(IOExternalMethodArguments *args, struct lav_submit_out *out);
++	IOReturn submitBuf(const struct lav_submit_buf *req, struct lav_submit_out *out);
++	IOReturn run(uint32_t *words, size_t size, struct lav_submit_out *out);
++
++public:
++	virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *props) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(LavenderGPUUserClient, IOUserClient);
++
++bool
++LavenderGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *props)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, props)) {
++		return false;
++	}
++	fTask = owningTask;
++	return true;
++}
++
++IOReturn
++LavenderGPUUserClient::clientClose(void)
++{
++	IOLockLock(gLavLock);
++	for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
++		if (fMemory[i] != NULL) {
++			if (fPooled[i]) {
++				lavPoolGive(fAddress[i], fSize[i]);
++			}
++			fMemory[i]->release();
++			fMemory[i] = NULL;
++			fPooled[i] = false;
++			fCached[i] = false;
++		}
++	}
++	IOLockUnlock(gLavLock);
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++LavenderGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOReturn ret = kIOReturnBadArgument;
++	IOLockLock(gLavLock);
++	if (type >= 1 && type <= LAV_BUFFERS && fMemory[type - 1] != NULL) {
++		fMemory[type - 1]->retain();
++		*memory = fMemory[type - 1];
++		*options = fCached[type - 1] ? kIOMapCopybackCache : kIOMapWriteCombineCache;
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(gLavLock);
++	return ret;
++}
++
++IOReturn
++LavenderGPUUserClient::bufferNew(struct lav_buf_new *req)
++{
++	IOMemoryDescriptor *memory = NULL;
++	uint64_t size = (req->size + 4095ull) & ~4095ull;
++	uint64_t pa = 0;
++	bool pooled = false;
++	bool cached = (req->pad & 1u) != 0;
++	uint32_t slot = LAV_BUFFERS;
++
++	if (req->size == 0 || size > LAV_BUFFER_MAX) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(gLavLock);
++	pa = lavPoolTake(size);
++	IOLockUnlock(gLavLock);
++	if (pa != 0) {
++		memory = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)size, kIODirectionInOut);
++		if (memory != NULL) {
++			pooled = true;
++		} else {
++			IOLockLock(gLavLock);
++			lavPoolGive(pa, size);
++			IOLockUnlock(gLavLock);
++			pa = 0;
++		}
++	}
++	if (memory == NULL) {
++		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | (cached ? kIOMapCopybackCache : kIOMapWriteCombineCache),
++		    round_page_64(size),
++		    0x00000000FFFFF000ULL);
++		if (bmd != NULL) {
++			IOByteCount seg = 0;
++			addr64_t first = bmd->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++			if (first != 0 && seg >= size && first + size <= 0x100000000ULL) {
++				memory = bmd;
++				pa = first;
++			} else {
++				bmd->release();
++			}
++		}
++	}
++	if (memory == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOLockLock(gLavLock);
++	for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
++		if (fMemory[i] == NULL) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot == LAV_BUFFERS) {
++		if (pooled) {
++			lavPoolGive(pa, size);
++		}
++		IOLockUnlock(gLavLock);
++		memory->release();
++		return kIOReturnNoResources;
++	}
++	fMemory[slot] = memory;
++	fAddress[slot] = pa;
++	fSize[slot] = size;
++	fPooled[slot] = pooled;
++	fCached[slot] = cached;
++	req->handle = slot + 1;
++	req->address = pa;
++	req->size = size;
++	IOLockUnlock(gLavLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++LavenderGPUUserClient::bufferFree(uint32_t handle)
++{
++	IOReturn ret = kIOReturnBadArgument;
++	IOLockLock(gLavLock);
++	if (handle >= 1 && handle <= LAV_BUFFERS && fMemory[handle - 1] != NULL) {
++		if (fPooled[handle - 1]) {
++			lavPoolGive(fAddress[handle - 1], fSize[handle - 1]);
++		}
++		fMemory[handle - 1]->release();
++		fMemory[handle - 1] = NULL;
++		fPooled[handle - 1] = false;
++		fCached[handle - 1] = false;
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(gLavLock);
++	return ret;
++}
++
++IOReturn
++LavenderGPUUserClient::run(uint32_t *words, size_t size, struct lav_submit_out *out)
++{
++	IOReturn ret = kIOReturnSuccess;
++	int status = 0;
++	IOLockLock(gLavLock);
++	out->fence = lavender_gpu_service_submit(words, (uint32_t)(size / 4), &status);
++	if (out->fence != 0) {
++		gLavSubmits++;
++		gLavLast = out->fence;
++	}
++	IOLockUnlock(gLavLock);
++	out->status = (uint32_t)status;
++	if (status != 0) {
++		ret = kIOReturnIOError;
++	}
++	IOFree(words, size);
++	return ret;
++}
++
++IOReturn
++LavenderGPUUserClient::submit(IOExternalMethodArguments *args, struct lav_submit_out *out)
++{
++	size_t size = args->structureInputDescriptor != NULL ?
++	    (size_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	if (size == 0 || size > LAV_SUBMIT_MAX || (size & 3) != 0) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t *words = (uint32_t *)IOMalloc(size);
++	if (words == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->readBytes(0, words, size) != size) {
++			IOFree(words, size);
++			return kIOReturnVMError;
++		}
++	} else {
++		memcpy(words, args->structureInput, size);
++	}
++	return run(words, size, out);
++}
++
++IOReturn
++LavenderGPUUserClient::submitBuf(const struct lav_submit_buf *req, struct lav_submit_out *out)
++{
++	size_t size = (size_t)req->dwords * 4;
++	IOReturn ret = kIOReturnBadArgument;
++	if (req->dwords == 0 || size > LAV_SUBMIT_MAX || (req->offset & 3) != 0) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t *words = (uint32_t *)IOMalloc(size);
++	if (words == NULL) {
++		return kIOReturnNoMemory;
++	}
++	IOLockLock(gLavLock);
++	if (req->handle >= 1 && req->handle <= LAV_BUFFERS && fMemory[req->handle - 1] != NULL &&
++	    (uint64_t)req->offset + size <= fMemory[req->handle - 1]->getLength()) {
++		ret = (fMemory[req->handle - 1]->readBytes(req->offset, words, size) == size) ?
++		    kIOReturnSuccess : kIOReturnVMError;
++	}
++	IOLockUnlock(gLavLock);
++	if (ret != kIOReturnSuccess) {
++		IOFree(words, size);
++		return ret;
++	}
++	return run(words, size, out);
++}
++
++IOReturn
++LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	(void)dispatch; (void)target; (void)reference;
++	union {
++		struct lav_info info;
++		struct lav_buf_new bufNew;
++		struct lav_buf_free bufFree;
++		struct lav_submit_out out;
++	} r;
++	size_t size = args->structureInputSize;
++	size_t outSize = 0;
++	IOReturn ret = kIOReturnSuccess;
++	bzero(&r, sizeof(r));
++	switch (selector) {
++	case kLavInfo:
++		r.info.version = 1;
++		r.info.ready = lavender_gpu_service_ready() ? 1 : 0;
++		r.info.submits = gLavSubmits;
++		r.info.last_fence = gLavLast;
++		outSize = sizeof(r.info);
++		break;
++	case kLavBufNew:
++		if (args->structureInput == NULL || size < sizeof(uint64_t)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&r.bufNew, args->structureInput, size < sizeof(r.bufNew) ? size : sizeof(r.bufNew));
++		ret = bufferNew(&r.bufNew);
++		outSize = sizeof(r.bufNew);
++		break;
++	case kLavBufFree:
++		if (args->structureInput == NULL || size < sizeof(uint32_t)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&r.bufFree, args->structureInput, size < sizeof(r.bufFree) ? size : sizeof(r.bufFree));
++		ret = bufferFree(r.bufFree.handle);
++		break;
++	case kLavSubmit:
++		if (!lavender_gpu_service_ready()) {
++			return kIOReturnNotReady;
++		}
++		ret = submit(args, &r.out);
++		outSize = sizeof(r.out);
++		break;
++	case kLavSubmitBuf:
++		if (args->structureInput == NULL || size < sizeof(struct lav_submit_buf)) {
++			return kIOReturnBadArgument;
++		}
++		if (!lavender_gpu_service_ready()) {
++			return kIOReturnNotReady;
++		}
++		ret = submitBuf((const struct lav_submit_buf *)args->structureInput, &r.out);
++		outSize = sizeof(r.out);
++		break;
++	case kLavMetal:
++		if (args->structureInput == NULL || size < sizeof(uint32_t)) {
++			return kIOReturnBadArgument;
++		}
++		ret = lavMetalSet(*(const uint32_t *)args->structureInput);
++		break;
++	default:
++		return kIOReturnUnsupported;
++	}
++	if (args->structureOutput != NULL && outSize != 0) {
++		if (args->structureOutputSize > outSize) {
++			args->structureOutputSize = (uint32_t)outSize;
++		}
++		memcpy(args->structureOutput, &r, args->structureOutputSize);
++	}
++	return ret;
++}
++
++class LavenderGPU : public IOService {
++	OSDeclareDefaultStructors(LavenderGPU);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(LavenderGPU, IOService);
++
++bool
++LavenderGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	registerService();
++	uint32_t on = 0;
++	if (PE_parse_boot_argn("lavmetal", &on, sizeof(on)) && on != 0) {
++		lavMetalSet(1);
++	}
++	IOLog("LavenderGPU: service started and registered (onclite A506)\n");
++	return true;
++}
++
++IOReturn
++LavenderGPU::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    OSDictionary *properties, IOUserClient **handler)
++{
++	LavenderGPUUserClient *c = OSTypeAlloc(LavenderGPUUserClient);
++	if (c == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this) || !c->start(this)) {
++		c->release();
++		return kIOReturnError;
++	}
++	*handler = c;
++	return kIOReturnSuccess;
++}
++
++void
++LavenderGPUStart(void)
++{
++	if (gLavLock == NULL) {
++		gLavLock = IOLockAlloc();
++	}
++	IOService *provider = IOService::getPlatform();
++	LavenderGPU *gpu = OSTypeAlloc(LavenderGPU);
++	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
++		OSSafeReleaseNULL(gpu);
++		IOLog("LavenderGPU: cannot create service\n");
++		return;
++	}
++	if (!gpu->start(provider)) {
++		gpu->detach(provider);
++		IOLog("LavenderGPU: service failed to start\n");
++	}
++	gpu->release();
++}
++
++#endif /* ARM64_BOARD_CONFIG_ONCLITE */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/VinceGPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/LavenderGPU.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

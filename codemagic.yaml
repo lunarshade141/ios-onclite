@@ -112,3 +112,54 @@ workflows:
       - build-topaz/out/*
       - build-mesa/meson-setup.log
       - build-mesa/ninja.log
+
+  lavender-metal-onclite:
+    name: LavenderMetal A506 bundle (onclite)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.0
+      vars:
+        HAKIOS_REPO: https://github.com/oosexgang/hakios-xnu-kernel
+        HAKIOS_SHA: 62e09f850f1f713192228cb9031da256033ede93
+        B: /tmp/mi
+    scripts:
+      - name: Fetch hakios Mesa patches
+        script: |
+          set -e
+          git clone --filter=blob:none --no-checkout "$HAKIOS_REPO" /tmp/hakios
+          git -C /tmp/hakios checkout -q "$HAKIOS_SHA"
+          cp -R /tmp/hakios/components/metal/plugin/tools/mesa /tmp/mesa-patches
+          (cd /tmp/mesa-patches && patch -s -p1 < "$CM_BUILD_DIR/lavender-metal/tools/mesa-ios/air-texture-array-slot.patch")
+      - name: Build Mesa archives for iOS (A506/ir3)
+        script: |
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          for pkg in meson ninja bison flex pkg-config; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          xcodebuild -version
+          bash lavender-metal/tools/mesa-ios/build-mac.sh /tmp/mesa-patches
+      - name: Build LavenderMetal.bundle (Adreno 506)
+        script: |
+          set -e
+          cd lavender-metal/userland
+          sed -i '' 's/-std=c++17 -O2 -w/-std=c++17 -O2 -w -Wno-invalid-constexpr/' ../tools/mesa-ios/flags.sh
+          chmod +x build-lavmetal.sh hk/build-ios.sh
+          bash build-lavmetal.sh
+          ls -l out/LavenderMetal.bundle/LavenderMetal
+          test "$(stat -f %z out/LavenderMetal.bundle/LavenderMetal)" -lt 8200000
+      - name: Package
+        script: |
+          set -e
+          cd lavender-metal/userland/out
+          tar czf "$CM_BUILD_DIR/LavenderMetal.bundle.tgz" LavenderMetal.bundle
+          cp lavmetal_switch lavmetal_test lavqc_test lavca_test lavbl "$CM_BUILD_DIR/"
+    artifacts:
+      - LavenderMetal.bundle.tgz
+      - lavmetal_switch
+      - lavmetal_test
+      - lavqc_test
+      - lavca_test
+      - lavbl
