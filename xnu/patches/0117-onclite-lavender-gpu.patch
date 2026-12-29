@@ -104,7 +104,7 @@ diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LavenderGPU.cpp
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,558 @@
 +/*
 + * LavenderGPU: IOKit service for LavenderMetal.bundle (native Metal on Adreno 506).
 + * Backed by the verified 11/11 onclite Adreno 506 bring-up in bsd/dev/vince_adreno.c.
@@ -119,6 +119,7 @@ new file mode 100644
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOUserClient.h>
 +#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOSubMemoryDescriptor.h>
 +#include <pexpert/pexpert.h>
 +#include <mach/vm_param.h>
 +#include <sys/systm.h>
@@ -141,10 +142,8 @@ new file mode 100644
 +#define LAV_BUFFERS     256
 +#define LAV_BUFFER_MAX  (16ull << 20)
 +#define LAV_SUBMIT_MAX  65536u
-+#define LAV_POOL_PA     0x5c000000ull
-+#define LAV_POOL_SIZE   0x08000000ull   /* 128 MiB, below 4 GB, outside XNU RAM */
-+#define LAV_POOL_UNIT   4096ull
-+#define LAV_POOL_UNITS  (LAV_POOL_SIZE / LAV_POOL_UNIT)
++#define LAV_POOL_MAX_BYTES 0x06000000ull   /* try up to 96 MiB early contiguous RAM */
++#define LAV_POOL_UNIT      4096ull
 +
 +struct lav_info { uint32_t version, ready, submits, last_fence; };
 +struct lav_buf_new { uint64_t size; uint32_t handle, pad; uint64_t address; };
@@ -156,6 +155,10 @@ new file mode 100644
 +static uint32_t gLavSubmits = 0;
 +static uint32_t gLavLast = 0;
 +static uint32_t *gLavPoolBits = NULL;
++static IOBufferMemoryDescriptor *gLavPoolDesc = NULL;
++static uint64_t gLavPoolPA = 0;
++static uint64_t gLavPoolSize = 0;
++static uint64_t gLavPoolUnits = 0;
 +static IOService *gLavAccel = NULL;
 +
 +static bool
@@ -174,17 +177,54 @@ new file mode 100644
 +	}
 +}
 +
++static void
++lavPoolInit(void)
++{
++	if (gLavPoolDesc != NULL) {
++		return;
++	}
++	static const uint64_t kSizes[] = {
++		LAV_POOL_MAX_BYTES, 0x04000000ull, 0x03000000ull, 0x02000000ull,
++	};
++	for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
++		uint64_t sz = kSizes[i];
++		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache,
++		    sz,
++		    0x00000000FFFFF000ULL);
++		if (bmd != NULL) {
++			IOByteCount seg = 0;
++			addr64_t first = bmd->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++			if (first != 0 && seg >= sz && first + sz <= 0x100000000ULL) {
++				uint64_t units = sz / LAV_POOL_UNIT;
++				uint32_t *bits = (uint32_t *)IOMallocZero(units / 8);
++				if (bits != NULL) {
++					bzero(bmd->getBytesNoCopy(), sz);
++					gLavPoolDesc = bmd;
++					gLavPoolPA = first;
++					gLavPoolSize = sz;
++					gLavPoolUnits = units;
++					gLavPoolBits = bits;
++					IOLog("LavenderGPU: early RAM pool %llu MiB at PA 0x%llx\n",
++					    (unsigned long long)(sz >> 20), (unsigned long long)first);
++					return;
++				}
++			}
++			bmd->release();
++		}
++	}
++	IOLog("LavenderGPU: early RAM pool alloc failed (will fall back per buffer)\n");
++}
++
 +static uint64_t
 +lavPoolTake(uint64_t size)
 +{
-+	uint64_t need = size / LAV_POOL_UNIT, run = 0;
-+	if (gLavPoolBits == NULL) {
-+		gLavPoolBits = (uint32_t *)IOMallocZero(LAV_POOL_UNITS / 8);
-+		if (gLavPoolBits == NULL) {
-+			return 0;
-+		}
++	if (gLavPoolBits == NULL || gLavPoolDesc == NULL) {
++		return 0;
 +	}
-+	for (uint64_t i = 0; i < LAV_POOL_UNITS; i++) {
++	uint64_t need = size / LAV_POOL_UNIT, run = 0;
++	for (uint64_t i = 0; i < gLavPoolUnits; i++) {
 +		if (lavBitGet(i)) {
 +			run = 0;
 +		} else if (++run == need) {
@@ -192,7 +232,7 @@ new file mode 100644
 +			for (uint64_t j = start; j <= i; j++) {
 +				lavBitSet(j, true);
 +			}
-+			return LAV_POOL_PA + start * LAV_POOL_UNIT;
++			return gLavPoolPA + start * LAV_POOL_UNIT;
 +		}
 +	}
 +	return 0;
@@ -201,10 +241,10 @@ new file mode 100644
 +static void
 +lavPoolGive(uint64_t pa, uint64_t size)
 +{
-+	if (gLavPoolBits == NULL || pa < LAV_POOL_PA || pa + size > LAV_POOL_PA + LAV_POOL_SIZE) {
++	if (gLavPoolBits == NULL || pa < gLavPoolPA || pa + size > gLavPoolPA + gLavPoolSize) {
 +		return;
 +	}
-+	uint64_t start = (pa - LAV_POOL_PA) / LAV_POOL_UNIT;
++	uint64_t start = (pa - gLavPoolPA) / LAV_POOL_UNIT;
 +	uint64_t need = size / LAV_POOL_UNIT;
 +	for (uint64_t j = 0; j < need; j++) {
 +		lavBitSet(start + j, false);
@@ -333,9 +373,26 @@ new file mode 100644
 +	if (req->size == 0 || size > LAV_BUFFER_MAX) {
 +		return kIOReturnBadArgument;
 +	}
-+	/* Allocate real XNU-owned contiguous RAM below 4 GB (avoids SIGBUS on withPhysicalAddress IO mappings) */
-+	(void)pooled;
-+	{
++	/* Carve from early XNU-owned contiguous RAM pool first (avoids fragmentation & SIGBUS). */
++	IOLockLock(gLavLock);
++	pa = lavPoolTake(size);
++	IOLockUnlock(gLavLock);
++	if (pa != 0) {
++		uint64_t off = pa - gLavPoolPA;
++		IOSubMemoryDescriptor *sub = IOSubMemoryDescriptor::withSubRange(
++		    gLavPoolDesc, off, size, kIODirectionInOut);
++		if (sub != NULL) {
++			bzero((uint8_t *)gLavPoolDesc->getBytesNoCopy() + off, size);
++			memory = sub;
++			pooled = true;
++		} else {
++			IOLockLock(gLavLock);
++			lavPoolGive(pa, size);
++			IOLockUnlock(gLavLock);
++			pa = 0;
++		}
++	}
++	if (memory == NULL) {
 +		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 +		    kernel_task,
 +		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache,
@@ -590,6 +647,7 @@ new file mode 100644
 +	if (gLavLock == NULL) {
 +		gLavLock = IOLockAlloc();
 +	}
++	lavPoolInit();
 +	IOService *provider = IOService::getPlatform();
 +	LavenderGPU *gpu = OSTypeAlloc(LavenderGPU);
 +	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {

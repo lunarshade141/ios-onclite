@@ -272,6 +272,19 @@ def build(seed=None, qemu=False, highmem=False, onclite=False):
     ])
 
     product_props = d22ap_product()
+    if onclite and product_props:
+        # Redmi 7 has an 8-bit sRGB LCD, not a P3 OLED. Advertising P3 makes
+        # backboardd switch its Metal swapchain to 2-plane b3a8 (format 550)
+        # and BGR10_XR (554), which LavenderMetal does not support.
+        patched = []
+        for k, v in product_props:
+            if k == 'artwork-display-gamut':
+                patched.append((k, cstr('sRGB')))
+            elif k == 'oled-display':
+                patched.append((k, u32(0)))
+            else:
+                patched.append((k, v))
+        product_props = patched
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     if onclite:
