@@ -85,7 +85,7 @@ index a62416c..3f17510 100644
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
  	void addClient(IOMobileFramebufferUserClient *client);
-@@ -126,6 +174,236 @@ public:
+@@ -126,6 +174,238 @@ public:
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
  
@@ -106,9 +106,11 @@ index a62416c..3f17510 100644
 +		return false;
 +	}
 +	fPhys = reg[0];
-+	fWidth = SWEET_FB_LOGICAL_W;
-+	fHeight = SWEET_FB_LOGICAL_H;
-+	fRowBytes = SWEET_FB_LOGICAL_W * 4;
++	uint32_t native = 0;
++	PE_parse_boot_argn("onclite_native", &native, sizeof(native));
++	fWidth = native ? 720 : SWEET_FB_LOGICAL_W;
++	fHeight = native ? 1520 : SWEET_FB_LOGICAL_H;
++	fRowBytes = fWidth * 4;
 +	if ((uint64_t)fRowBytes * fHeight > reg[1]) {
 +		IOLog("ONCLITE FB: shadow region 0x%llx too small\n", reg[1]);
 +		return false;
@@ -352,7 +354,7 @@ index a62416c..3f17510 100644
  	fWorkLoop = IOWorkLoop::workLoop();
  	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
  		IOLog("SWEET FB: setup failed\n");
-@@ -194,15 +460,30 @@ AppleCLCD::start(IOService *provider)
+@@ -194,15 +460,36 @@ AppleCLCD::start(IOService *provider)
  	}
  	uint32_t hz = 10;
  	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
@@ -380,6 +382,12 @@ index a62416c..3f17510 100644
  	setProperty("external", false);
  	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
  	registerService();
++#if defined(ONCLITE)
++	if (fWidth == 720 && fHeight == 1520) {
++		fLogicalW = 720;
++		fLogicalH = 1520;
++	}
++#endif
 -	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
 -	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
 +	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u, vsync %u us\n",

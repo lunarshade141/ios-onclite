@@ -17,7 +17,9 @@ ARGS="debug=0x8 serial=3 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 $*"
 case " $* " in *" cpus="*) ;; *) ARGS="$ARGS cpus=1" ;; esac
 [ -n "$RD" ] && ARGS="$ARGS rd=md0"
 O=onclite/out
-python3 -I tools/mkadt.py $O/onclite.adt --onclite
+ADT_FLAGS="--onclite"
+case " $* " in *" onclite_native=1 "*) ADT_FLAGS="$ADT_FLAGS --native" ;; esac
+python3 -I tools/mkadt.py $O/onclite.adt $ADT_FLAGS
 python3 -I tools/mkpayload.py "$K" $O/onclite.adt $O/payload-$NAME.bin --cmdline "$ARGS" ${RD:+--ramdisk "$RD"}
 onclite/shim/build.sh $O/payload-$NAME.bin >/dev/null
 cp onclite/shim/out/onclite-boot.img $O/boot-$NAME.img
