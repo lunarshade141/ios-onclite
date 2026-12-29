@@ -85,7 +85,7 @@ index a62416c..3f17510 100644
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
  	void addClient(IOMobileFramebufferUserClient *client);
-@@ -126,6 +174,213 @@ public:
+@@ -126,6 +174,236 @@ public:
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
  
@@ -283,13 +283,36 @@ index a62416c..3f17510 100644
 +void
 +AppleCLCD::panelPower(bool on)
 +{
++	uint32_t keep = 0;
++	if (!on && PE_parse_boot_argn("onclite_keep_on", &keep, sizeof(keep)) && keep != 0) {
++		IOLog("ONCLITE FB: panel off skipped (onclite_keep_on=1)\n");
++		return;
++	}
 +	bool a, b;
 +	if (on) {
 +		a = dsiSend(0x05, 0x29, 0);
++		if (!a) {
++			IOSleep(20);
++			a = dsiSend(0x05, 0x29, 0);
++		}
++		IOSleep(50);
 +		b = dsiSend(0x15, 0x51, fBlLevel);
++		if (!b) {
++			IOSleep(20);
++			b = dsiSend(0x15, 0x51, fBlLevel);
++		}
 +	} else {
 +		a = dsiSend(0x15, 0x51, 0);
++		if (!a) {
++			IOSleep(10);
++			a = dsiSend(0x15, 0x51, 0);
++		}
++		IOSleep(20);
 +		b = dsiSend(0x05, 0x28, 0);
++		if (!b) {
++			IOSleep(10);
++			b = dsiSend(0x05, 0x28, 0);
++		}
 +	}
 +	IOLog("ONCLITE FB: panel %s by DCS: %s/%s\n", on ? "on" : "off",
 +	    a ? "done" : "NO DONE", b ? "done" : "NO DONE");
