@@ -2714,22 +2714,31 @@ runDraw(struct op * op)
 		r->index_max = (uint32_t)((ib->b.len - d->ioff) / (d->isize == 1 ? 2 : 4));
 	}
 	if (r->prim == 6 && r->index_gpu == 0 && r->first == 0 && r->count >= 3 && r->count <= 4096) {
-		/* a triangle strip is drawn as a triangle list from a small index table: the first strip draw hung the CP */
+		/* a triangle strip is drawn as a triangle list from an immutable index table: the first strip draw hung the CP,
+		 * and rewriting one shared table per draw corrupted earlier strip draws still queued in gPend */
 		static struct lbuf stripIdx;
-		uint32_t * ix;
-		uint32_t n = 0;
+		static BOOL stripInit;
 
-		if (stripIdx.len == 0 && !lavBufNew(4096 * 3 * 4, &stripIdx)) {
-			lavlog("draw of %s: no memory for the strip indices", name);
-			free(r);
-			return NO;
+		if (!stripInit) {
+			if (!lavBufNew(4096 * 3 * 4, &stripIdx)) {
+				lavlog("draw of %s: no memory for the strip indices", name);
+				free(r);
+				return NO;
+			}
+			uint32_t * ix = (uint32_t *)stripIdx.cpu;
+			uint32_t total = 0;
+
+			for (uint32_t k = 0; k + 2 < 4096; k++) {
+				ix[total++] = (k & 1) ? k + 1 : k;
+				ix[total++] = (k & 1) ? k : k + 1;
+				ix[total++] = k + 2;
+			}
+			if (stripIdx.cached) {
+				sys_dcache_flush(stripIdx.cpu, (size_t)total * 4);
+			}
+			stripInit = YES;
 		}
-		ix = (uint32_t *)stripIdx.cpu;
-		for (uint32_t k = 0; k + 2 < r->count; k++) {
-			ix[n++] = (k & 1) ? k + 1 : k;
-			ix[n++] = (k & 1) ? k : k + 1;
-			ix[n++] = k + 2;
-		}
+		uint32_t n = (r->count - 2) * 3;
 		r->prim = 4;
 		r->index_gpu = stripIdx.gpu;
 		r->index_size = 2;
@@ -2838,7 +2847,7 @@ runDraw(struct op * op)
 	/* a draw over many rows goes in bands of BAND rows, batched into one submit: a full-screen draw on the 1080x2340 target hung the
 	 * whole SoC (the GPU stalls the bus), while the same draw split into smaller scissor bands completes */
 	uint32_t bandH = r->scissor[3];
-	if (bandH > LAV_BAND_ROWS) {
+	if (bandH > LAV_BAND_ROWS && !(lav5_exp() & 512)) {
 		r->band_step = LAV_BAND_ROWS;
 		if (gDrawTrace) {
 			lavlog("draw: %u rows batched in bands of %u", bandH, LAV_BAND_ROWS);

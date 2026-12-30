@@ -664,7 +664,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	out(s, A5XX_HLSQ_CONTROL_2_REG_FACEREGID(fs->face_regid) | A5XX_HLSQ_CONTROL_2_REG_SAMPLEID(NOREG) |
 	    A5XX_HLSQ_CONTROL_2_REG_SAMPLEMASK(NOREG) | A5XX_HLSQ_CONTROL_2_REG_CENTERRHW(fs->ij_regid[3]));
 	out(s, A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(fs->ij_regid[0]) | A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(fs->ij_regid[4]) |
-	    A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[2]) | A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[5]));
+	    A5XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(fs->ij_regid[2]) | A5XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(fs->ij_regid[5]));
 	out(s, A5XX_HLSQ_CONTROL_4_REG_XYCOORDREGID(fs->frag_coord_regid) |
 	    A5XX_HLSQ_CONTROL_4_REG_ZWCOORDREGID(VALIDREG(fs->frag_coord_regid) ? fs->frag_coord_regid + 2 : NOREG) |
 	    A5XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(fs->ij_regid[1]) | A5XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(fs->ij_regid[6]));
@@ -978,6 +978,15 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 			uint32_t by = r->scissor[1] + off;
 			uint32_t bh = r->scissor[3] - off < band_step ? r->scissor[3] - off : band_step;
 
+			wfi(s);
+			pkt7(s, CP_EVENT_WRITE, 4);
+			out(s, PC_CCU_FLUSH_COLOR_TS);
+			out(s, (uint32_t)r->flush_gpu);
+			out(s, (uint32_t)(r->flush_gpu >> 32));
+			out(s, 0xc0c0c0c3);
+			wfi(s);
+			pkt4(s, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
+			out(s, 0); out(s, 0); out(s, 0); out(s, 0); out(s, 0x12);
 			wfi(s);
 			pkt4(s, REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
 			out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(r->scissor[0]) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(by));
