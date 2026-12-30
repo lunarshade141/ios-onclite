@@ -48,7 +48,7 @@
  bool
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +/*
 + * Built-in IOSurface for SWEET (see SweetSurface.cpp).
 + *
@@ -64,6 +64,7 @@
 +#if defined(SWEET)
 +#include <IOKit/IOMemoryDescriptor.h>
 +#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOSubMemoryDescriptor.h>
 +#include <libkern/c++/OSObject.h>
 +#include <mach/mach_types.h>
 +
@@ -84,6 +85,7 @@
 +	uint16_t bytesPerElement;
 +	uint8_t  elementWidth, elementHeight;
 +	uint32_t cacheMode, planeCount, parentID;
++	uint32_t compSlot;                      /* 0: unpooled; 1..N: early contiguous pool slot */
 +	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
 +
 +	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
@@ -116,7 +118,7 @@
 +#endif /* _SWEET_SURFACE_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,990 @@
 +/*
 + * Built-in IOSurface for SWEET.
 + *
@@ -193,12 +195,61 @@
 +static uint32_t      sweet_surface_creates_logged;
 +static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 +#define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
++#define SWEET_COMP_SLOTS                6u
++#define SWEET_COMP_SLOT_BYTES           (12ull << 20)
++
++#if defined(ONCLITE)
++static IOBufferMemoryDescriptor *gCompPoolDesc[SWEET_COMP_SLOTS];
++static uint64_t gCompPoolPA[SWEET_COMP_SLOTS];
++static bool gCompPoolInUse[SWEET_COMP_SLOTS];
++static uint32_t gCompPoolCount = 0;
++
++static void
++sweet_comp_pool_init(void)
++{
++	if (gCompPoolCount != 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < SWEET_COMP_SLOTS; i++) {
++		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache | kIOMemoryKernelUserShared,
++		    SWEET_COMP_SLOT_BYTES,
++		    0x00000000FFFFF000ULL);
++		if (bmd == NULL) {
++			break;
++		}
++		IOByteCount seg = 0;
++		addr64_t first = bmd->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++		if (first == 0 || (first & 63) != 0 || seg < SWEET_COMP_SLOT_BYTES || first + SWEET_COMP_SLOT_BYTES > 0x100000000ULL) {
++			bmd->release();
++			break;
++		}
++		bzero(bmd->getBytesNoCopy(), SWEET_COMP_SLOT_BYTES);
++		gCompPoolDesc[gCompPoolCount] = bmd;
++		gCompPoolPA[gCompPoolCount] = first;
++		gCompPoolInUse[gCompPoolCount] = false;
++		gCompPoolCount++;
++	}
++	IOLog("SWEET SURF: early contiguous compositor pool %u slots x %u MiB\n",
++	    gCompPoolCount, (unsigned)(SWEET_COMP_SLOT_BYTES >> 20));
++}
++#endif
 +
 +OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 +
 +void
 +SweetSurface::free()
 +{
++#if defined(ONCLITE)
++	if (compSlot >= 1 && compSlot <= SWEET_COMP_SLOTS && sweet_surface_lock != NULL) {
++		IOLockLock(sweet_surface_lock);
++		gCompPoolInUse[compSlot - 1] = false;
++		IOLockUnlock(sweet_surface_lock);
++		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
++		compSlot = 0;
++	} else
++#endif
 +	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 +		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
 +	}
@@ -211,6 +262,11 @@
 +uintptr_t
 +SweetSurface::kernelAddress()
 +{
++#if defined(ONCLITE)
++	if (compSlot >= 1 && compSlot <= gCompPoolCount && gCompPoolDesc[compSlot - 1] != NULL) {
++		return (uintptr_t)gCompPoolDesc[compSlot - 1]->getBytesNoCopy();
++	}
++#endif
 +	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
 +	if (buffer != NULL) {
 +		return (uintptr_t)buffer->getBytesNoCopy();
@@ -512,6 +568,9 @@
 +		return false;
 +	}
 +	sweet_surface_init_lock();
++#if defined(ONCLITE)
++	sweet_comp_pool_init();
++#endif
 +	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 +	registerService();
 +	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
@@ -792,28 +851,56 @@
 +	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 +	ret = sweet_surface_layout(s, props);
 +	if (ret == kIOReturnSuccess) {
-+		IOBufferMemoryDescriptor *mem = NULL;
++		IOMemoryDescriptor *mem = NULL;
 +		IOOptionBits mapCache = kIOMapDefaultCache;
 +		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 +		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
 +#if defined(ONCLITE)
-+			/* Compositor single-plane RGBA surfaces: allocate physically contiguous below 4 GB
-+			 * so LavenderMetal can render directly into the IOSurface and MDP5 VIG0 can scan it out
-+			 * with zero CPU/GPU copies. Fall back to ordinary wired pages if fragmented. */
++			/* Compositor single-plane RGBA surfaces: carve from the early contiguous pool first
++			 * so later surfaces (id 27/28/57/58/64/65) also stay zero-copy below 4 GB. */
 +			if (s->bytesPerElement == 4 && s->planeCount == 0 && s->width >= 700 && s->height >= 1280) {
-+				IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-+				    kernel_task,
-+				    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache | kIOMemoryKernelUserShared,
-+				    ((uint64_t)s->allocSize + (uint64_t)page_size - 1) & ~((uint64_t)page_size - 1),
-+				    0x00000000FFFFF000ULL);
-+				if (cmem != NULL) {
-+					IOByteCount seg = 0;
-+					addr64_t first = cmem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
-+					if (first != 0 && (first & 63) == 0 && seg >= s->allocSize && first + s->allocSize <= 0x100000000ULL) {
-+						mem = cmem;
-+						mapCache = kIOMapCopybackCache;
-+					} else {
-+						cmem->release();
++				uint64_t rsz = ((uint64_t)s->allocSize + (uint64_t)page_size - 1) & ~((uint64_t)page_size - 1);
++				if (rsz <= SWEET_COMP_SLOT_BYTES && gCompPoolCount != 0) {
++					IOLockLock(sweet_surface_lock);
++					for (uint32_t ci = 0; ci < gCompPoolCount; ci++) {
++						if (!gCompPoolInUse[ci]) {
++							gCompPoolInUse[ci] = true;
++							s->compSlot = ci + 1;
++							break;
++						}
++					}
++					IOLockUnlock(sweet_surface_lock);
++					if (s->compSlot != 0) {
++						uint32_t ci = s->compSlot - 1;
++						IOSubMemoryDescriptor *sub = IOSubMemoryDescriptor::withSubRange(
++						    gCompPoolDesc[ci], 0, rsz, kIODirectionInOut);
++						if (sub != NULL) {
++							bzero(gCompPoolDesc[ci]->getBytesNoCopy(), s->allocSize);
++							mem = sub;
++							mapCache = kIOMapCopybackCache;
++						} else {
++							IOLockLock(sweet_surface_lock);
++							gCompPoolInUse[ci] = false;
++							IOLockUnlock(sweet_surface_lock);
++							s->compSlot = 0;
++						}
++					}
++				}
++				if (mem == NULL) {
++					IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++					    kernel_task,
++					    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache | kIOMemoryKernelUserShared,
++					    rsz,
++					    0x00000000FFFFF000ULL);
++					if (cmem != NULL) {
++						IOByteCount seg = 0;
++						addr64_t first = cmem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++						if (first != 0 && (first & 63) == 0 && seg >= s->allocSize && first + s->allocSize <= 0x100000000ULL) {
++							mem = cmem;
++							mapCache = kIOMapCopybackCache;
++						} else {
++							cmem->release();
++						}
 +					}
 +				}
 +			}
@@ -826,7 +913,16 @@
 +			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
 +			ret = kIOReturnNoMemory;
 +		} else {
-+			bzero(mem->getBytesNoCopy(), s->allocSize);
++#if defined(ONCLITE)
++			if (s->compSlot == 0) {
++				IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, mem);
++				if (b != NULL) {
++					bzero(b->getBytesNoCopy(), s->allocSize);
++				}
++			}
++#else
++			bzero(((IOBufferMemoryDescriptor *)mem)->getBytesNoCopy(), s->allocSize);
++#endif
 +			s->memory = mem;
 +			s->mapCache = mapCache;
 +			if (!sweet_surface_publish(s)) {

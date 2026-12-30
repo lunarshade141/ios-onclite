@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -159,7 +159,15 @@
+@@ -159,7 +159,16 @@
  	uint32_t      fOutW, fOutH, fOutX, fOutY;      /* scaled canvas inside the panel */
  	uint8_t       fByteComp[3];   /* per byte: 0 = G, 1 = B, 2 = R (MDP5 unpack) */
  	uint32_t     *fMapX, *fMapY;  /* panel pixel -> canvas pixel */
@@ -10,6 +10,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	bool          fZeroOn;
 +	bool          fZeroProg;
 +	SweetSurface *fShownSurface;  /* retained while VIG0 scans it out */
++	SweetSurface *fPrevSurface;   /* retained one extra flip so MDP5 finishes scanout */
 +	uint64_t      fShownPhys;
 +	uint32_t      fShownStride;
  	bool panelSetup(void);
@@ -17,7 +18,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	void panelCopy(void);
  	bool dsiSend(uint8_t dtype, uint8_t cmd, uint8_t param);
  	void panelPower(bool on);
-@@ -286,16 +294,90 @@
+@@ -286,16 +294,91 @@
  	}
  	IOLog("ONCLITE FB: canvas %ux%u at 0x%llx -> panel %ux%u at 0x%llx (%ux%u at %u,%u)\n",
  	    fWidth, fHeight, fPhys, fPanelW, fPanelH, fPanelPhys, fOutW, fOutH, fOutX, fOutY);
@@ -28,6 +29,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		fZeroOn = false;
 +		fZeroProg = false;
 +		fShownSurface = NULL;
++		fPrevSurface = NULL;
 +		fShownPhys = 0;
 +		fShownStride = 0;
 +		(void)PE_parse_boot_argn("onclitezero", &zero, sizeof(zero));
@@ -108,7 +110,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* Cost of the CPU scale+convert, logged every 200 copies (lag hunt). */
  	static uint64_t copies, total_abs;
  	uint64_t t0 = mach_absolute_time();
-@@ -682,10 +765,38 @@
+@@ -682,10 +765,41 @@
  			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
  			    get32(a, 12), dx, dy, w, h);
  		}
@@ -119,7 +121,9 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		if (s == fSurface) {
 +			if (fZeroOn) {
 +				vig0Flip(fPhys, fRowBytes);
-+				OSSafeReleaseNULL(fShownSurface);
++				OSSafeReleaseNULL(fPrevSurface);
++				fPrevSurface = fShownSurface;
++				fShownSurface = NULL;
 +			}
  			OSSafeReleaseNULL(s);
  			continue;
@@ -135,7 +139,8 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +			if (first != 0 && (first & 63) == 0 && seg >= need && first + need <= 0x100000000ULL) {
 +				static bool flipLogged = false;
 +				vig0Flip(first, s->bytesPerRow);
-+				OSSafeReleaseNULL(fShownSurface);
++				OSSafeReleaseNULL(fPrevSurface);
++				fPrevSurface = fShownSurface;
 +				fShownSurface = s;
 +				if (!flipLogged) {
 +					flipLogged = true;

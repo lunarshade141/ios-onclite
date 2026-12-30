@@ -86,7 +86,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, onclite=False, native=False):
+def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res750=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     if onclite:
@@ -115,7 +115,7 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False):
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(2 if (onclite and native) else 3)),
+        ('display-scale', u32(2 if (onclite and (native or res750)) else 3)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -237,8 +237,8 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(720 if (onclite and native) else 1125)),
-            ('canvas-height', u32(1520 if (onclite and native) else 2436)),
+            ('canvas-width', u32(750 if (onclite and res750) else (720 if (onclite and native) else 1125))),
+            ('canvas-height', u32(1624 if (onclite and res750) else (1520 if (onclite and native) else 2436))),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -324,7 +324,7 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False):
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, onclite='--onclite' in sys.argv, native='--native' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, onclite='--onclite' in sys.argv, native='--native' in sys.argv, res750='--750' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
