@@ -27,6 +27,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
+#include <libkern/OSCacheControl.h>
 #include "lava5.h"
 #include "lavcc.h"
 #include <mach/mach.h>
@@ -124,7 +125,10 @@ lavBufNewDirectF(size_t len, struct lbuf * b, uint32_t flags)
 		return NO;
 	}
 	b->cpu = (void *)(uintptr_t)b->map;
-	b->cached = (flags & 1) != 0;
+	/* kernel 0117 maps every LavenderGPU buffer kIOMapCopybackCache (write-back):
+	 * mark cached=1 so CPU<->GPU cache flushes actually execute on ARM64 */
+	b->cached = 1;
+	(void)flags;
 	return YES;
 }
 
@@ -197,8 +201,12 @@ slabAdd(void)
 				first = k;
 				gSlabs[i].npages = (uint32_t)(gSlabs[i].big.len / POOL_PAGE);
 				gSlabs[i].used = calloc(gSlabs[i].npages, 1);
+				if (gSlabs[i].used == NULL) {
+					lavBufFreeDirect(&gSlabs[i].big);
+					return NO;
+				}
 				lavlog("slab %d: %zu bytes at GPU %#llx", i, gSlabs[i].big.len, (unsigned long long)gSlabs[i].big.gpu);
-				return gSlabs[i].used != NULL;
+				return YES;
 			}
 		}
 		return NO;
@@ -237,8 +245,12 @@ lavBufNew(size_t len, struct lbuf * b)
 			b->cpu = (uint8_t *)sl->big.cpu + (size_t)at * POOL_PAGE;
 			b->len = (size_t)npages * POOL_PAGE;
 			b->map = 0;
+			b->cached = sl->big.cached;
 			pthread_mutex_unlock(&gPoolLock);
 			memset(b->cpu, 0, b->len);
+			if (b->cached && b->len <= (1u << 20)) {
+				sys_dcache_flush(b->cpu, b->len);
+			}
 			return YES;
 		}
 		if (attempt == 0 && !slabAdd()) {
@@ -344,6 +356,19 @@ static size_t gPendN;
 static size_t gBytesUsed;
 static unsigned gCommitGen = 1;
 static int gNoBatch;
+static int gLavProf, gLavNoSkip, gLavPixelTrace, gLavTrace;
+
+static void
+lavFlushCpuRange(const struct lbuf * b, size_t off, size_t len)
+{
+	if (!b->cached || b->cpu == NULL || len == 0 || off >= b->len) {
+		return;
+	}
+	if (len > b->len - off) {
+		len = b->len - off;
+	}
+	sys_dcache_flush((uint8_t *)b->cpu + off, len);
+}
 
 static BOOL
 lavFlush(void)
@@ -711,9 +736,12 @@ deviceNewBuffer(__unused id self, __unused SEL _cmd, uint64_t length, uint64_t o
 	ok = lavBufNew((size_t)length, &st->b);
 	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
+		[o release];
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
+	if (st->b.cached && st->b.slab < 0 && st->b.len <= (1u << 20)) {
+		sys_dcache_flush(st->b.cpu, st->b.len);
+	}
 	st->options = options;
 	return o;
 }
@@ -724,7 +752,10 @@ deviceNewBufferBytes(id self, SEL _cmd, const void * bytes, uint64_t length, uin
 	id o = deviceNewBuffer(self, _cmd, length, options);
 
 	if (o != nil && bytes != NULL) {
-		memcpy(STATE(o, struct bufstate)->b.cpu, bytes, (size_t)length);
+		struct bufstate * st = STATE(o, struct bufstate);
+
+		memcpy(st->b.cpu, bytes, (size_t)length);
+		lavFlushCpuRange(&st->b, 0, (size_t)length);
 	}
 	return o;
 }
@@ -785,8 +816,13 @@ bufferGPUAddress(id self, __unused SEL _cmd)
 }
 
 static void
-bufferDidModify(__unused id self, __unused SEL _cmd, __unused NSRange r)
+bufferDidModify(id self, __unused SEL _cmd, NSRange r)
 {
+	struct bufstate * st = STATE(self, struct bufstate);
+
+	if (r.length != 0) {
+		lavFlushCpuRange(&st->b, r.location, r.length);
+	}
 }
 
 static uint64_t
@@ -1113,6 +1149,8 @@ runFill(struct op * op)
 		lavlog("fill: %llu head and %llu tail bytes by the CPU", (unsigned long long)head, (unsigned long long)tail);
 	}
 	memset(cpu, op->value, (size_t)head);
+	memset(cpu + head + body, op->value, (size_t)tail);
+	lavFlushCpuRange(&d->b, op->dstOff, (size_t)size);
 	if (body != 0) {
 		struct stream * s = calloc(1, sizeof(*s));
 		uint32_t words[1000];
@@ -1137,8 +1175,8 @@ runFill(struct op * op)
 			}
 		}
 		free(s);
+		lavFlushCpuRange(&d->b, op->dstOff + (size_t)head, (size_t)body);
 	}
-	memset(cpu + head + body, op->value, (size_t)tail);
 	return YES;
 }
 
@@ -1169,6 +1207,7 @@ runCopy(struct op * op)
 	tail = size - head - body;
 	if (body == 0) {
 		memmove(dcpu, scpu, (size_t)size);
+		lavFlushCpuRange(&db->b, op->dstOff, (size_t)size);
 		lavlog("copy of %llu bytes entirely by the CPU (too small or misaligned)", (unsigned long long)size);
 		return YES;
 	}
@@ -1176,6 +1215,9 @@ runCopy(struct op * op)
 		lavlog("copy: %llu head and %llu tail bytes by the CPU", (unsigned long long)head, (unsigned long long)tail);
 	}
 	memmove(dcpu, scpu, (size_t)head);
+	memmove(dcpu + head + body, scpu + head + body, (size_t)tail);
+	lavFlushCpuRange(&sb->b, op->srcOff, (size_t)size);
+	lavFlushCpuRange(&db->b, op->dstOff, (size_t)size);
 	{
 		struct stream * s = calloc(1, sizeof(*s));
 		uint64_t done = 0;
@@ -1198,7 +1240,7 @@ runCopy(struct op * op)
 			return NO;
 		}
 	}
-	memmove(dcpu + head + body, scpu + head + body, (size_t)tail);
+	lavFlushCpuRange(&db->b, op->dstOff + (size_t)head, (size_t)body);
 	return YES;
 }
 
@@ -1810,6 +1852,7 @@ makePipeline(id function, NSError ** err)
 	pthread_mutex_unlock(&gGPULock);
 	memset(ps->code.cpu, 0, ps->code.len);
 	memcpy(ps->code.cpu, k.words, (size_t)k.nwords * 4);
+	lavFlushCpuRange(&ps->code, 0, ps->code.len);
 	ps->function = [function retain];
 	lavlog("pipeline %s: %u words, instrlen %u, constlen %u, %u ssbos, %u ranges, code at GPU %#llx", k.name, k.nwords,
 	    k.instrlen, k.constlen, k.num_ssbos, k.nranges, (unsigned long long)ps->code.gpu);
@@ -2165,7 +2208,22 @@ runDispatch(struct op * op)
 		free(w);
 		return NO;
 	}
+	lavFlushCpuRange(&gBytes, 0, boff);
+	for (int i = 0; i < LAV5_MAX_BUFFERS; i++) {
+		if (d->buf[i] != nil) {
+			struct bufstate * b = STATE(d->buf[i], struct bufstate);
+
+			lavFlushCpuRange(&b->b, d->off[i], b->b.len - d->off[i]);
+		}
+	}
 	ok = lavSubmit(w, n);
+	for (int i = 0; ok && i < LAV5_MAX_BUFFERS; i++) {
+		if (d->buf[i] != nil) {
+			struct bufstate * b = STATE(d->buf[i], struct bufstate);
+
+			lavFlushCpuRange(&b->b, d->off[i], b->b.len - d->off[i]);
+		}
+	}
 	lavlog("dispatch of %s: %ux%ux%u groups of %ux%ux%u, %zu words, %s", ps->k.name, ld.groups[0], ld.groups[1], ld.groups[2],
 	    ld.local[0], ld.local[1], ld.local[2], n, ok ? "done" : "FAILED");
 	free(w);
@@ -2265,7 +2323,11 @@ cbCommit(id self, __unused SEL _cmd)
 	gTSpec = gTCopy = gTBuild = gTSubmit = gNSub = gPixels = 0;
 	gFnStatN = 0;
 	gTimeOn = access("/var/tmp/lavtime", F_OK) == 0;
-	BOOL prof = access("/var/tmp/lavprof", F_OK) == 0;
+	gLavProf = access("/var/tmp/lavprof", F_OK) == 0;
+	gLavNoSkip = access("/var/tmp/lavnoskip", F_OK) == 0;
+	gLavPixelTrace = access("/var/tmp/lavpixeltrace", F_OK) == 0;
+	gLavTrace = access("/var/tmp/lavtrace", F_OK) == 0;
+	BOOL prof = gLavProf != 0;
 	if (prof) {
 		lavlog("commit: %zu ops, %lu drawables, %lu scheduled, %lu completed handlers", st->nops, (unsigned long)[st->drawables count],
 		    (unsigned long)[st->scheduled count], (unsigned long)[st->handlers count]);

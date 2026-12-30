@@ -96,12 +96,15 @@ static void
 texCpuDone(struct texstate * t, size_t off, size_t len)
 {
 	if (t->b.cached && len != 0 && off < t->b.len) {
-		size_t end = off + len + 4096;
+		size_t avail = t->b.len - off;
+		size_t end = len < avail ? len : avail;
 
-		if (end > t->b.len) {
-			end = t->b.len;
+		if (avail - end > 4096) {
+			end += 4096;
+		} else {
+			end = avail;
 		}
-		sys_dcache_flush((uint8_t *)t->b.cpu + off, end - off);
+		sys_dcache_flush((uint8_t *)t->b.cpu + off, end);
 	}
 }
 
@@ -165,9 +168,9 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	ok = lavBufNewTex((len + 4095) & ~(size_t)4095, &st->b);
 	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
+		[o release];
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
 	texCpuDone(st, 0, st->b.len);
 	st->width = (uint32_t)w;
 	st->height = (uint32_t)h;
@@ -274,7 +277,6 @@ surfaceDiffCopy(struct texstate * t, uint8_t * base, size_t sp, size_t row, size
 			memcpy(s->mem + y * sp, cpu + y * pitch, row);
 		}
 		s->valid = YES;
-		texCpuDoneRows(t, 0, rows);
 		return (long)rows;
 	}
 	uint8_t * sh = s->mem;
@@ -292,7 +294,6 @@ surfaceDiffCopy(struct texstate * t, uint8_t * base, size_t sp, size_t row, size
 		}
 		__sync_fetch_and_add(&changed, c);
 	});
-	texCpuDoneRows(t, ya, yb);
 	return changed;
 }
 
@@ -324,7 +325,7 @@ surfaceCopyRows(struct texstate * t, BOOL toSurface, size_t ya, size_t yb, BOOL 
 	BOOL tracePixels = pixelTraces < 24 && toSurface && t->bpp == 4 &&
 	    t->width == 1080 && rows == 2340 && ya == 0 && yb == rows &&
 	    base != NULL && t->b.cpu != NULL && sp >= row && t->pitch >= row &&
-	    access("/var/tmp/lavpixeltrace", F_OK) == 0;
+	    gLavPixelTrace;
 	struct surface_pixel_sample source = {};
 
 	if (tracePixels) {
@@ -353,6 +354,10 @@ surfaceCopyRows(struct texstate * t, BOOL toSurface, size_t ya, size_t yb, BOOL 
 		size_t pitch = t->pitch;
 
 		uint64_t copyStart = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+		if (toSurface && yb > ya) {
+			/* invalidate CPU cache lines before reading GPU-rendered pixels */
+			texCpuDoneRows(t, ya, yb);
+		}
 		long diffRows = toSurface ? surfaceDiffCopy(t, base, sp, row, rows, ya, yb) : -1;
 
 		if (diffRows >= 0) {
@@ -380,7 +385,11 @@ surfaceCopyRows(struct texstate * t, BOOL toSurface, size_t ya, size_t yb, BOOL 
 		}
 		if (yb > ya) {
 			uint64_t cacheStart = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
-			texCpuDoneRows(t, ya, yb);
+			if (!toSurface) {
+				texCpuDoneRows(t, ya, yb);
+			} else if (diffRows != 0) {
+				sys_dcache_flush(base + ya * sp, (yb - ya) * sp);
+			}
 			if (profile) {
 				cacheNs = clock_gettime_nsec_np(CLOCK_MONOTONIC) - cacheStart;
 			}
@@ -391,7 +400,7 @@ surfaceCopyRows(struct texstate * t, BOOL toSurface, size_t ya, size_t yb, BOOL 
 	} else if (!toSurface) {
 		t->synced = 1;
 	}
-	if (toSurface && t->bpp == 4 && access("/var/tmp/lavtrace", F_OK) == 0) {
+	if (toSurface && t->bpp == 4 && gLavTrace) {
 		/* what the display is about to scan out: a 16x16 grid of the surface, how many samples are not black, and three of them */
 		unsigned lit = 0, tot = 0;
 		const uint32_t * c = (const uint32_t *)(base + (rows / 2) * sp + (t->width / 2) * 4);
@@ -463,13 +472,15 @@ runTexCopy(struct op * op)
 	}
 	if (s->surface != NULL && !s->directSurface) {
 		surfaceCopy(s, NO);
+	} else if (op->ch != 0) {
+		/* drop stale CPU lines before reading GPU-rendered source */
+		texCpuDoneRows(s, op->cy, op->cy + op->ch);
 	}
 	for (uint64_t y = 0; y < op->ch; y++) {
 		memmove((uint8_t *)d->b.cpu + (op->cdy + y) * d->pitch + op->cdx * d->bpp,
 		    (uint8_t *)s->b.cpu + (op->cy + y) * s->pitch + op->cx * s->bpp, op->cw * s->bpp);
 	}
 	if (op->ch != 0) {
-		texCpuDoneRows(s, op->cy, op->cy + op->ch);
 		texCpuDoneRows(d, op->cdy, op->cdy + op->ch);
 	}
 	return YES;
@@ -1290,10 +1301,10 @@ texGetBytes(id self, __unused SEL _cmd, void * dst, uint64_t pitch, LavRegion r,
 		lavlog("getBytes: region outside the texture");
 		return;
 	}
+	texCpuDoneRows(st, r.origin.y, r.origin.y + r.size.height);
 	for (uint64_t y = 0; y < r.size.height; y++) {
 		memcpy((uint8_t *)dst + y * pitch, (uint8_t *)st->b.cpu + (r.origin.y + y) * st->pitch + r.origin.x * st->bpp, r.size.width * st->bpp);
 	}
-	texCpuDoneRows(st, r.origin.y, r.origin.y + r.size.height);
 }
 
 static void
@@ -1374,6 +1385,7 @@ codeBuf(struct lbuf * b, const struct lav5_kernel * k, BOOL locked)
 	if (ok) {
 		memset(b->cpu, 0, b->len);
 		memcpy(b->cpu, k->words, (size_t)k->nwords * 4);
+		lavFlushCpuRange(b, 0, b->len);
 	}
 	return ok;
 }
@@ -2024,7 +2036,23 @@ rpDealloc(id self, __unused SEL _cmd)
 	if (st->fcode.handle != 0) {
 		lavBufFree(&st->fcode);
 	}
+	for (unsigned i = 0; i < st->nspec; i++) {
+		struct rspec * sp = st->spec[i];
+
+		if (sp != NULL) {
+			if (sp->vcode.handle != 0) {
+				lavBufFree(&sp->vcode);
+			}
+			if (sp->fcode.handle != 0) {
+				lavBufFree(&sp->fcode);
+			}
+			lavcc_stage_free(&sp->vs);
+			lavcc_stage_free(&sp->fs);
+			free(sp);
+		}
+	}
 	pthread_mutex_unlock(&gGPULock);
+	free(st->fmask);
 	lavcc_stage_free(&st->vs);
 	lavcc_stage_free(&st->fs);
 	[st->vfn release];
@@ -2540,8 +2568,7 @@ runClear(struct op * op)
 	uint32_t px = t->format == PF_BGRA8 ? (b | g << 8 | r << 16 | a << 24) : (r | g << 8 | b << 16 | a << 24);
 	static unsigned clearTraces;
 
-	if (clearTraces < 12 && t->width == 1080 && t->height == 2340 &&
-	    access("/var/tmp/lavpixeltrace", F_OK) == 0) {
+	if (clearTraces < 12 && t->width == 1080 && t->height == 2340 && gLavPixelTrace) {
 		clearTraces++;
 		lavlog("surface operation: clear id %u gpu %llx format %u value %08x",
 		    t->surface != NULL ? (unsigned)IOSurfaceGetID(t->surface) : 0,
@@ -2610,20 +2637,25 @@ static struct lbuf gPvt[2];     /* private memory of the vertex and the fragment
 static BOOL
 runDraw(struct op * op)
 {
+	static struct lav5_render gDrawRec;
+	static uint32_t gDrawWords[STREAM_WORDS];
 	struct draw * d = op->draw;
 	struct rpipe * rp = STATE(d->pipeline, struct rpipe);
 	struct texstate * t = STATE(d->target, struct texstate);
-	struct lav5_render * r = calloc(1, sizeof(*r));
+	struct lav5_render * r = &gDrawRec;
 	uint32_t * w;
 	const char * why = NULL;
-	size_t n, boff;
+	size_t n, boff, boff0, needBytes = 0;
 	BOOL ok;
 	const char * name = rp->vs.k.name[0] ? rp->vs.k.name : "(render)";
 
-	gDrawTrace = access("/var/tmp/lavtrace", F_OK) == 0;
+	gDrawTrace = gLavTrace;
 	if (!pfIsDraw(t->format)) {
 		lavlog("draw of %s skipped: the colour target has pixel format %u, only RGBA8/BGRA8 are drawn into", name, t->format);
-		free(r);
+		return YES;
+	}
+	if (d->count == 0 || d->instances == 0 || d->scissor[2] == 0 || d->scissor[3] == 0 ||
+	    d->scissor[0] >= t->width || d->scissor[1] >= t->height) {
 		return YES;
 	}
 	/* a draw that writes no colour in any target does nothing here (there is no depth or stencil to write); the RB hangs on it */
@@ -2637,19 +2669,29 @@ runDraw(struct op * op)
 		}
 		if (!any) {
 			lavlog("draw of %s skipped: the colour write mask is 0", name);
-			free(r);
 			return YES;
 		}
 	}
+	for (int i = 0; i < LAV5_MAX_BUFFERS; i++) {
+		if (d->vbuf[i] == nil && d->vbytes[i] != NULL) {
+			needBytes += (d->vblen[i] + 15u) & ~15u;
+		}
+		if (d->fbuf[i] == nil && d->fbytes[i] != NULL) {
+			needBytes += (d->fblen[i] + 15u) & ~15u;
+		}
+	}
 	if (gBytes.handle == 0 && !lavBufNew(65536, &gBytes)) {
-		free(r);
 		return NO;
 	}
-	if (gBytesUsed + 16384 > gBytes.len && !lavFlush()) {
-		free(r);
+	if (needBytes > gBytes.len) {
+		lavlog("draw of %s: setBytes total %zu exceeds %zu", name, needBytes, gBytes.len);
 		return NO;
 	}
-	boff = gBytesUsed;
+	if (gBytesUsed + needBytes > gBytes.len && !lavFlush()) {
+		return NO;
+	}
+	memset(r, 0, sizeof(*r));
+	boff0 = boff = gBytesUsed;
 	uint64_t tp0 = clock_gettime_nsec_np(CLOCK_MONOTONIC), tEntry = tp0;
 	const struct rspec * sp = rpipeSpecialise(rp, d);
 	const struct lav5_stage * vsx = sp != NULL ? &sp->vs : &rp->vs, * fsx = sp != NULL ? &sp->fs : &rp->fs;
@@ -2671,7 +2713,6 @@ runDraw(struct op * op)
 
 			if (!lavBufNew(bytes, &nb)) {
 				lavlog("draw of %s: no memory for %u bytes of private memory", name, bytes);
-				free(r);
 				return NO;
 			}
 			gPvt[i] = nb;
@@ -2692,10 +2733,48 @@ runDraw(struct op * op)
 	memcpy(r->attr, rp->attr, sizeof(r->attr));
 	if (!bindStage(r->vs_buf, r->vbuf, d->vbuf, d->voff, d->vbytes, d->vblen, rp->stride, &boff, name) ||
 	    !bindStage(r->fs_buf, NULL, d->fbuf, d->foff, d->fbytes, d->fblen, NULL, &boff, name)) {
-		free(r);
 		return NO;
 	}
 	gBytesUsed = (boff + 15) & ~(size_t)15;
+	if (gBytesUsed > boff0) {
+		lavFlushCpuRange(&gBytes, boff0, gBytesUsed - boff0);
+	}
+	/* flush CPU-written vertex/SSBO buffer ranges so the non-coherent A506 sees fresh data */
+	for (uint32_t ai = 0; ai < rp->nattr; ai++) {
+		uint32_t bi = rp->attr[ai].buffer;
+
+		if (bi < LAV5_MAX_BUFFERS && d->vbuf[bi] != nil && rp->stride[bi] != 0) {
+			struct bufstate * vb = STATE(d->vbuf[bi], struct bufstate);
+			size_t rem = vb->b.len - d->voff[bi];
+			size_t span;
+
+			if (d->isize == 0) {
+				span = ((size_t)d->first + (size_t)d->count) * (size_t)rp->stride[bi];
+				if (span > rem) {
+					span = rem;
+				}
+			} else {
+				span = rem < 524288u ? rem : 524288u;
+			}
+			lavFlushCpuRange(&vb->b, d->voff[bi], span);
+		}
+	}
+	for (uint32_t si = 0; si < vsx->k.num_ssbos && si < LAV5_MAX_BUFFERS; si++) {
+		if (d->vbuf[si] != nil) {
+			struct bufstate * sb = STATE(d->vbuf[si], struct bufstate);
+			size_t rem = sb->b.len - d->voff[si];
+
+			lavFlushCpuRange(&sb->b, d->voff[si], rem < 262144u ? rem : 262144u);
+		}
+	}
+	for (uint32_t si = 0; si < fsx->k.num_ssbos && si < LAV5_MAX_BUFFERS; si++) {
+		if (d->fbuf[si] != nil) {
+			struct bufstate * sb = STATE(d->fbuf[si], struct bufstate);
+			size_t rem = sb->b.len - d->foff[si];
+
+			lavFlushCpuRange(&sb->b, d->foff[si], rem < 262144u ? rem : 262144u);
+		}
+	}
 	r->prim = d->prim;
 	r->first = d->first;
 	r->count = d->count;
@@ -2706,9 +2785,9 @@ runDraw(struct op * op)
 
 		if (d->ioff >= ib->b.len) {
 			lavlog("indexed draw: the index buffer offset is past its end");
-			free(r);
 			return NO;
 		}
+		lavFlushCpuRange(&ib->b, d->ioff, (size_t)d->count * (d->isize == 1 ? 2u : 4u));
 		r->index_gpu = ib->b.gpu + d->ioff;
 		r->index_size = d->isize;
 		r->index_max = (uint32_t)((ib->b.len - d->ioff) / (d->isize == 1 ? 2 : 4));
@@ -2722,7 +2801,6 @@ runDraw(struct op * op)
 		if (!stripInit) {
 			if (!lavBufNew(4096 * 3 * 4, &stripIdx)) {
 				lavlog("draw of %s: no memory for the strip indices", name);
-				free(r);
 				return NO;
 			}
 			uint32_t * ix = (uint32_t *)stripIdx.cpu;
@@ -2733,9 +2811,7 @@ runDraw(struct op * op)
 				ix[total++] = (k & 1) ? k : k + 1;
 				ix[total++] = k + 2;
 			}
-			if (stripIdx.cached) {
-				sys_dcache_flush(stripIdx.cpu, (size_t)total * 4);
-			}
+			lavFlushCpuRange(&stripIdx, 0, (size_t)total * 4);
 			stripInit = YES;
 		}
 		uint32_t n = (r->count - 2) * 3;
@@ -2746,7 +2822,10 @@ runDraw(struct op * op)
 		r->count = n;
 	}
 	memcpy(r->viewport, d->viewport, sizeof(r->viewport));
-	memcpy(r->scissor, d->scissor, sizeof(r->scissor));
+	r->scissor[0] = d->scissor[0];
+	r->scissor[1] = d->scissor[1];
+	r->scissor[2] = d->scissor[2] > t->width - d->scissor[0] ? t->width - d->scissor[0] : d->scissor[2];
+	r->scissor[3] = d->scissor[3] > t->height - d->scissor[1] ? t->height - d->scissor[1] : d->scissor[3];
 	r->cull = d->cull;
 	r->front_cw = d->front_cw;
 	r->blend = rp->blend[0];
@@ -2762,33 +2841,43 @@ runDraw(struct op * op)
 	}
 	r->rt[0] = (struct lav5_rt){ r->rt_gpu, r->rt_pitch, r->rt_format, 1 };
 	memcpy(r->blend_color, d->blend_color, sizeof(r->blend_color));
-	for (int i = 0; i < 16; i++) {
-		if (d->ftex[i] != nil) {
-			struct texstate * ts = STATE(d->ftex[i], struct texstate);
+	{
+		/* preserve gBytesUsed across lavFlush() while copying any sampled non-direct IOSurface atlas */
+		size_t keepBytes = gBytesUsed;
+		BOOL flushedAtlas = NO;
 
-			const struct pfmt * pf = pfmtOf(ts->format);
+		for (int i = 0; i < 16; i++) {
+			if (d->ftex[i] != nil) {
+				struct texstate * ts = STATE(d->ftex[i], struct texstate);
+				const struct pfmt * pf = pfmtOf(ts->format);
 
-			if (ts->surface != NULL && !ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
-				/* a texture over an IOSurface that is only sampled (a glyph atlas): its pixels live in the surface, bring them in */
-				uint64_t tc0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+				if (ts->surface != NULL && !ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
+					/* a texture over an IOSurface that is only sampled (a glyph atlas): its pixels live in the surface, bring them in */
+					uint64_t tc0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 
-				if (!lavFlush()) {
-					free(r);
-					return NO;
+					if (!flushedAtlas) {
+						if (!lavFlush()) {
+							return NO;
+						}
+						flushedAtlas = YES;
+					}
+					ts->copiedGen = gCommitGen;
+					surfaceCopy(ts, NO);
+					gTCopy += clock_gettime_nsec_np(CLOCK_MONOTONIC) - tc0;
+				} else if (ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
+					ts->copiedGen = gCommitGen;
+					texCpuDoneRows(ts, 0, ts->height);
 				}
-				ts->copiedGen = gCommitGen;
-				surfaceCopy(ts, NO);
-				gTCopy += clock_gettime_nsec_np(CLOCK_MONOTONIC) - tc0;
-			} else if (ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
-				ts->copiedGen = gCommitGen;
-				texCpuDoneRows(ts, 0, ts->height);
+				r->tex[i] = (struct lav5_tex){ ts->b.gpu, ts->width, ts->height, ts->pitch, pf != NULL ? pf->bgra : 0, 1,
+				    pf != NULL ? pf->tfmt : 0, pf != NULL ? pf->nch : 4, pf != NULL ? pf->alpha_only : 0, ts->type == 0,
+				    pf != NULL ? pf->srgb : 0 };
 			}
-			r->tex[i] = (struct lav5_tex){ ts->b.gpu, ts->width, ts->height, ts->pitch, pf != NULL ? pf->bgra : 0, 1,
-			    pf != NULL ? pf->tfmt : 0, pf != NULL ? pf->nch : 4, pf != NULL ? pf->alpha_only : 0, ts->type == 0,
-			    pf != NULL ? pf->srgb : 0 };
+			if (d->fsamp[i] != nil) {
+				r->samp[i] = *STATE(d->fsamp[i], struct lav5_samp);
+			}
 		}
-		if (d->fsamp[i] != nil) {
-			r->samp[i] = *STATE(d->fsamp[i], struct lav5_samp);
+		if (flushedAtlas) {
+			gBytesUsed = keepBytes;
 		}
 	}
 	r->flush_gpu = gStream.gpu + SCRATCH_OFFSET + 64;
@@ -2798,7 +2887,7 @@ runDraw(struct op * op)
 	if (strncmp([STATE(rp->ffn, struct fnstate)->name UTF8String], "attachment_clear_frag", 21) == 0) {
 		/* The clear is dead work when the next op is an opaque all-channels quad over the same target that covers the cleared rectangle (the
 		 * background fill CoreAnimation draws right after): skip it. Only for a clear that writes target 0 alone. /var/tmp/lavnoskip turns it off. */
-		if (gNextOp != NULL && gNextOp->kind == OP_DRAW && gNextOp->draw != NULL && access("/var/tmp/lavnoskip", F_OK) != 0) {
+		if (gNextOp != NULL && gNextOp->kind == OP_DRAW && gNextOp->draw != NULL && !gLavNoSkip) {
 			struct draw * nd = gNextOp->draw;
 			struct rpipe * nrp = STATE(nd->pipeline, struct rpipe);
 			BOOL only0 = YES;
@@ -2808,20 +2897,19 @@ runDraw(struct op * op)
 					only0 = NO;
 				}
 			}
-			if (only0 && nd->target == d->target && nd->count == 6 && !nrp->blend[0].enable && nrp->blend[0].writemask == 0xf &&
-			    rp->blend[0].writemask == 0xf && nd->scissor[0] <= d->scissor[0] && nd->scissor[1] <= d->scissor[1] &&
+			if (only0 && nd->target == d->target && nd->prim == 4 && nd->count == 6 && !nrp->fs.has_kill &&
+			    !nrp->blend[0].enable && nrp->blend[0].writemask == 0xf && rp->blend[0].writemask == 0xf &&
+			    nd->scissor[0] <= d->scissor[0] && nd->scissor[1] <= d->scissor[1] &&
 			    nd->scissor[0] + nd->scissor[2] >= d->scissor[0] + d->scissor[2] && nd->scissor[1] + nd->scissor[3] >= d->scissor[1] + d->scissor[3] &&
 			    strncmp([STATE(nrp->ffn, struct fnstate)->name UTF8String], "attachment_clear_frag", 21) != 0) {
-				free(r);
 				return YES;
 			}
 		}
 
 		if (!lavFlush()) {
-			free(r);
 			return NO;
 		}
-		uint32_t sx = d->scissor[0], sy = d->scissor[1], sw = d->scissor[2], sh = d->scissor[3];
+		uint32_t sx = r->scissor[0], sy = r->scissor[1], sw = r->scissor[2], sh = r->scissor[3];
 
 		for (int i = 0; i < 8; i++) {
 			struct texstate * tt = i == 0 ? t : (d->xtarget[i] != nil ? STATE(d->xtarget[i], struct texstate) : NULL);
@@ -2840,8 +2928,9 @@ runDraw(struct op * op)
 				texCpuDoneRows(tt, sy, sy + sh < tt->height ? sy + sh : tt->height);
 			}
 		}
-		lavlog("draw: attachment clear done on the CPU (%u x %u at %u,%u)", sw, sh, sx, sy);
-		free(r);
+		if (gDrawTrace) {
+			lavlog("draw: attachment clear done on the CPU (%u x %u at %u,%u)", sw, sh, sx, sy);
+		}
 		return YES;
 	}
 	/* a draw over many rows goes in bands of BAND rows, batched into one submit: a full-screen draw on the 1080x2340 target hung the
@@ -2854,13 +2943,11 @@ runDraw(struct op * op)
 		}
 	}
 	tp0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-	w = malloc(STREAM_WORDS * 4);
+	w = gDrawWords;
 	n = lav5_build_render(w, STREAM_WORDS, r, &why);
 	gTBuild += clock_gettime_nsec_np(CLOCK_MONOTONIC) - tp0;
 	if (n == 0) {
 		lavlog("draw refused: %s", why != NULL ? why : "?");
-		free(w);
-		free(r);
 		return NO;
 	}
 	if (gDrawTrace) {
@@ -2981,8 +3068,7 @@ runDraw(struct op * op)
 	unsigned drawNumber = 0;
 	struct surface_pixel_sample before = {};
 
-	if (tracedDraws < 24 && t->bpp == 4 && t->width == 1080 && t->height == 2340 &&
-	    access("/var/tmp/lavpixeltrace", F_OK) == 0) {
+	if (tracedDraws < 24 && t->bpp == 4 && t->width == 1080 && t->height == 2340 && gLavPixelTrace) {
 		drawNumber = ++tracedDraws;
 		before = surfacePixelSample(t->b.cpu, t->pitch, t->width, t->height);
 		texCpuDoneRows(t, 0, t->height);
@@ -3014,7 +3100,7 @@ runDraw(struct op * op)
 		}
 	}
 	tp0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-	ok = (gDrawTrace || drawNumber != 0 || access("/var/tmp/lavprof", F_OK) == 0) ? lavSubmit(w, n) : lavQueue(w, n);
+	ok = (gDrawTrace || drawNumber != 0 || gLavProf) ? lavSubmit(w, n) : lavQueue(w, n);
 	gNSub++;
 	gTSubmit += clock_gettime_nsec_np(CLOCK_MONOTONIC) - tp0;
 	if (drawNumber != 0 && ok) {
@@ -3046,7 +3132,7 @@ runDraw(struct op * op)
 			gFnStat[si].px += (uint64_t)bandH * d->scissor[2];
 		}
 	}
-	if (access("/var/tmp/lavprof", F_OK) == 0) {
+	if (gLavProf) {
 		uint64_t ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - tp0, px = (uint64_t)bandH * d->scissor[2];
 
 		lavlog("prof: %s fs %u words (base %u) %llu kpix %llu ms = %llu ns/kpix; nrt %u blend %u masks %x/%x textures %d",
@@ -3097,7 +3183,5 @@ runDraw(struct op * op)
 	if (gDrawTrace || !ok) {
 		lavlog("draw: %u vertices x %u instances, prim %u, %zu words, %s", d->count, d->instances, d->prim, n, ok ? "done" : "FAILED");
 	}
-	free(w);
-	free(r);
 	return ok;
 }

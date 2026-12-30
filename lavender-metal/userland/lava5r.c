@@ -43,8 +43,22 @@ fui(float f)
 static inline uint16_t
 _mesa_float_to_half(float f)
 {
-	(void)f;
-	return 0;
+	uint32_t x = fui(f);
+	uint32_t sign = (x >> 16) & 0x8000u;
+	int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127 + 15;
+	uint32_t mant = x & 0x007fffffu;
+
+	if (exp <= 0) {
+		if (exp < -10) {
+			return (uint16_t)sign;
+		}
+		mant = (mant | 0x00800000u) >> (1 - exp);
+		return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+	}
+	if (exp >= 31) {
+		return (uint16_t)(sign | 0x7c00u | (mant != 0 && (x & 0x7f800000u) == 0x7f800000u ? 0x0200u : 0));
+	}
+	return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
 }
 
 #include "a5xx/adreno_common.xml.h"
@@ -353,19 +367,26 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	struct lav5_stage fsmod;
 	const struct lav5_stage * vs = r->vs, * fs;
 	if (r->nrt == 2 && r->blend.writemask == 0 && r->blend_x[1].writemask != 0) {
-		/* colour target 0 is masked and target 1 is the one written: draw to target 1 alone, as if it were target 0 */
-		rmod = *r;
-		fsmod = *r->fs;
-		rmod.rt_gpu = r->rt[1].gpu;
-		rmod.rt_pitch = r->rt[1].pitch;
-		rmod.rt_format = r->rt[1].format;
-		rmod.blend = r->blend_x[1];
-		rmod.nrt = 1;
-		rmod.rt[0] = r->rt[1];
-		fsmod.color_regid[0] = r->fs->color_regid[1];
-		fsmod.color_half[0] = r->fs->color_half[1];
-		fsmod.ncolor = r->fs->ncolor > 1 ? r->fs->ncolor - 1 : 1;
-		r = &rmod;
+		/* colour target 0 is masked and target 1 is the one written: draw to target 1 alone only if nothing reads either target back */
+		int reads_fb = 0;
+
+		for (unsigned q = 0; q < 32; q++) {
+			reads_fb |= r->fs->fb_target[q] != 0;
+		}
+		if (!reads_fb) {
+			rmod = *r;
+			fsmod = *r->fs;
+			rmod.rt_gpu = r->rt[1].gpu;
+			rmod.rt_pitch = r->rt[1].pitch;
+			rmod.rt_format = r->rt[1].format;
+			rmod.blend = r->blend_x[1];
+			rmod.nrt = 1;
+			rmod.rt[0] = r->rt[1];
+			fsmod.color_regid[0] = r->fs->color_regid[1];
+			fsmod.color_half[0] = r->fs->color_half[1];
+			fsmod.ncolor = r->fs->ncolor > 1 ? r->fs->ncolor - 1 : 1;
+			r = &rmod;
+		}
 	}
 	if (r->nrt == 2 && r->blend.writemask != 0 && r->blend_x[1].writemask == 0) {
 		/* target 1 is masked (nothing would be written) and nothing reads it back: draw to target 0 alone, saves its memory traffic */
@@ -399,11 +420,18 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	const char * e;
 	unsigned i, j, nvtx = 0;
 	uint32_t color_fmt = r->rt_format == 1 ? RB5_R8G8B8A8_UNORM : RB5_R8G8B8A8_UNORM;
-	enum a3xx_color_swap swap = r->rt_format == 1 ? WZYX : WXYZ;
 	int32_t vp_x, vp_y;
 	unsigned nrt = r->nrt ? r->nrt : 1;
 
 	*why = NULL;
+	if (r->scissor[2] == 0 || r->scissor[3] == 0 || r->rt_width == 0 || r->rt_height == 0 ||
+	    r->scissor[0] >= r->rt_width || r->scissor[1] >= r->rt_height) {
+		*why = "empty or out-of-bounds scissor rectangle";
+		return 0;
+	}
+	uint32_t scx = r->scissor[0], scy = r->scissor[1];
+	uint32_t scw = r->scissor[2] > r->rt_width - scx ? r->rt_width - scx : r->scissor[2];
+	uint32_t sch = r->scissor[3] > r->rt_height - scy ? r->rt_height - scy : r->scissor[3];
 	if (vs->nattr != r->nattr) {
 		*why = "the vertex stage's attributes and the vertex descriptor's differ in number";
 		return 0;
@@ -566,15 +594,15 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	set(s, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 0);
 
 	/* scissor (Metal's, top-left origin: the same numbers); first band if band_step > 0 */
-	uint32_t first_h = (r->band_step != 0 && r->scissor[3] > r->band_step) ? r->band_step : r->scissor[3];
+	uint32_t first_h = (r->band_step != 0 && sch > r->band_step) ? r->band_step : sch;
 	pkt4(s, REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
-	out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(r->scissor[0]) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(r->scissor[1]));
-	out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(r->scissor[0] + r->scissor[2] - 1) |
-	    A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(r->scissor[1] + first_h - 1));
+	out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(scx) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(scy));
+	out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(scx + scw - 1) |
+	    A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(scy + first_h - 1));
 	pkt4(s, REG_A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0, 2);
-	out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(r->scissor[0]) | A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(r->scissor[1]));
-	out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(r->scissor[0] + r->scissor[2] - 1) |
-	    A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(r->scissor[1] + first_h - 1));
+	out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(scx) | A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(scy));
+	out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(scx + scw - 1) |
+	    A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(scy + first_h - 1));
 
 	/* viewport: NDC y up to a window y down (Metal's), z in [0, 1] */
 	(void)vp_x; (void)vp_y;
@@ -882,7 +910,8 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 				const struct lav5_tex * t = i < 16 ? &r->tex[i] : &dummy;
 				uint32_t sx = A5XX_TEX_X, sy = A5XX_TEX_Y, sz = A5XX_TEX_Z, sw = A5XX_TEX_W;
 
-				if (i < 32 && fs->fb_target[i] != 0 && fs->fb_target[i] <= 8) {
+				if (i < 32 && fs->fb_target[i] != 0 && fs->fb_target[i] <= nrt &&
+				    r->rt[fs->fb_target[i] - 1].gpu != 0) {
 					/* a framebuffer fetch: the colour attachment the shader reads, as a texture at this unit */
 					const struct lav5_rt * rt = &r->rt[fs->fb_target[i] - 1];
 
@@ -950,6 +979,10 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		if (in == NULL) {
 			continue;               /* an attribute the vertex stage does not read */
 		}
+		if (vb->gpu == 0 || a->offset >= vb->bytes) {
+			*why = "vertex attribute buffer missing or offset past end";
+			return 0;
+		}
 		pkt4(s, REG_A5XX_VFD_FETCH(nvtx), 4);
 		out(s, (uint32_t)base);
 		out(s, (uint32_t)(base >> 32));
@@ -972,29 +1005,20 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	set(s, REG_A5XX_GRAS_SC_CNTL, 0x8);
 
 	/* the draw (and any remaining scissor bands in the same stream) */
-	uint32_t band_step = (r->band_step != 0 && r->scissor[3] > r->band_step) ? r->band_step : r->scissor[3];
-	for (uint32_t off = 0; off < r->scissor[3]; off += band_step) {
+	uint32_t band_step = (r->band_step != 0 && sch > r->band_step) ? r->band_step : sch;
+	for (uint32_t off = 0; off < sch; off += band_step) {
 		if (off > 0) {
-			uint32_t by = r->scissor[1] + off;
-			uint32_t bh = r->scissor[3] - off < band_step ? r->scissor[3] - off : band_step;
+			uint32_t by = scy + off;
+			uint32_t bh = sch - off < band_step ? sch - off : band_step;
 
 			wfi(s);
-			pkt7(s, CP_EVENT_WRITE, 4);
-			out(s, PC_CCU_FLUSH_COLOR_TS);
-			out(s, (uint32_t)r->flush_gpu);
-			out(s, (uint32_t)(r->flush_gpu >> 32));
-			out(s, 0xc0c0c0c3);
-			wfi(s);
-			pkt4(s, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
-			out(s, 0); out(s, 0); out(s, 0); out(s, 0); out(s, 0x12);
-			wfi(s);
 			pkt4(s, REG_A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0, 2);
-			out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(r->scissor[0]) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(by));
-			out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(r->scissor[0] + r->scissor[2] - 1) |
+			out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(scx) | A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(by));
+			out(s, A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_X(scx + scw - 1) |
 			    A5XX_GRAS_SC_SCREEN_SCISSOR_TL_0_Y(by + bh - 1));
 			pkt4(s, REG_A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0, 2);
-			out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(r->scissor[0]) | A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(by));
-			out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(r->scissor[0] + r->scissor[2] - 1) |
+			out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(scx) | A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(by));
+			out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(scx + scw - 1) |
 			    A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(by + bh - 1));
 			wfi(s);
 		}
