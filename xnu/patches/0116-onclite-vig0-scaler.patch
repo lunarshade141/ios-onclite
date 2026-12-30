@@ -17,7 +17,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	void panelCopy(void);
  	bool dsiSend(uint8_t dtype, uint8_t cmd, uint8_t param);
  	void panelPower(bool on);
-@@ -286,16 +294,91 @@
+@@ -286,16 +294,90 @@
  	}
  	IOLog("ONCLITE FB: canvas %ux%u at 0x%llx -> panel %ux%u at 0x%llx (%ux%u at %u,%u)\n",
  	    fWidth, fHeight, fPhys, fPanelW, fPanelH, fPanelPhys, fOutW, fOutH, fOutX, fOutY);
@@ -81,8 +81,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		fZeroProg = true;
 +		fShownPhys = pa;
 +		fShownStride = stride;
-+		IOLog("ONCLITE FB: VIG0 active at 0x%llx stride %u (%ux%u -> %ux%u at %u,%u), CTL0=0x%x
-+",
++		IOLog("ONCLITE FB: VIG0 active at 0x%llx stride %u (%ux%u -> %ux%u at %u,%u), CTL0=0x%x\n",
 +		    pa, stride, w, h, fOutW, fOutH, fOutX, fOutY, fZCtl[0]);
 +		return;
 +	}
@@ -109,7 +108,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	/* Cost of the CPU scale+convert, logged every 200 copies (lag hunt). */
  	static uint64_t copies, total_abs;
  	uint64_t t0 = mach_absolute_time();
-@@ -682,10 +765,39 @@
+@@ -682,10 +765,38 @@
  			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
  			    get32(a, 12), dx, dy, w, h);
  		}
@@ -140,8 +139,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +				fShownSurface = s;
 +				if (!flipLogged) {
 +					flipLogged = true;
-+					IOLog("ONCLITE FB: VIG0 ZERO-COPY page-flip active (id %u pa 0x%llx stride %u)
-+",
++					IOLog("ONCLITE FB: VIG0 ZERO-COPY page-flip active (id %u pa 0x%llx stride %u)\n",
 +					    s->id, (unsigned long long)first, s->bytesPerRow);
 +				}
 +				continue;
