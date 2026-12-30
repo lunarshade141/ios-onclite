@@ -85,6 +85,7 @@ struct texstate {
 	uint32_t * segLen;
 	uint32_t nseg, segsTried;
 	uint32_t segsLogged;                    /* the physical runs of the surface were listed once (debug) */
+	uint32_t directSurface;                 /* 1: b.gpu/b.cpu alias the contiguous IOSurface directly (zero-copy; do not lavBufFree) */
 	unsigned copiedGen;                     /* the commit that last copied the IOSurface into this texture (a draw samples it many times, one copy is enough) */
 	uint32_t synced;                        /* the texture memory equals the surface (written back whole once): a Load need not read the slow surface again */
 };
@@ -460,7 +461,7 @@ runTexCopy(struct op * op)
 		    d->height, d->bpp, (unsigned long long)op->cw, (unsigned long long)op->ch);
 		return YES;
 	}
-	if (s->surface != NULL) {
+	if (s->surface != NULL && !s->directSurface) {
 		surfaceCopy(s, NO);
 	}
 	for (uint64_t y = 0; y < op->ch; y++) {
@@ -1065,7 +1066,7 @@ cbSyncSurfaces(struct cbstate * st)
 
 		BOOL seen = NO;
 
-		if (tex == nil || STATE(tex, struct texstate)->surface == NULL) {
+		if (tex == nil || STATE(tex, struct texstate)->surface == NULL || STATE(tex, struct texstate)->directSurface) {
 			continue;
 		}
 		/* every draw of the commit that targets the same surface would copy all of it again: once is enough, the texture is final */
@@ -1139,6 +1140,63 @@ deviceNewTextureSurface(id self, SEL cmd, id desc, IOSurfaceRef surface, uint64_
 		    surface != NULL ? IOSurfaceGetPixelFormat(surface) : 0);
 		return nil;
 	}
+	/* Zero-copy path: when the IOSurface is a single contiguous run < 4 GB with 64-byte aligned pitch,
+	 * render/sample directly in the IOSurface memory (eliminates shadow copy, memcmp, and 11 MB CPU sync).
+	 * lavexp bit 256 disables zero-copy for A/B debugging. */
+	if (!(lav5_exp() & 256) && lavOpen()) {
+		uint64_t w = msgU(desc, "width"), h = msgU(desc, "height"), fmt = msgU(desc, "pixelFormat");
+		uint64_t type = msgU(desc, "textureType"), depth = msgU(desc, "depth"), mips = msgU(desc, "mipmapLevelCount");
+		uint64_t samples = msgU(desc, "sampleCount"), layers = msgU(desc, "arrayLength");
+		const struct pfmt * pf = pfmtOf(fmt);
+		size_t sp = IOSurfaceGetBytesPerRow(surface), alloc = IOSurfaceGetAllocSize(surface);
+
+		if (pf != NULL && w != 0 && h != 0 && w <= 4096 && h <= 4096 && (type == 2 || type == 0) &&
+		    depth <= 1 && mips <= 1 && samples <= 1 && layers <= 1 &&
+		    IOSurfaceGetBytesPerElement(surface) == pf->bpp &&
+		    IOSurfaceGetWidth(surface) >= w && IOSurfaceGetHeight(surface) >= h &&
+		    (sp & 63) == 0 && sp >= (size_t)w * pf->bpp) {
+			size_t len = (sp * (size_t)h + 4095) & ~(size_t)4095;
+
+			if (len <= (16u << 20) && alloc >= len && IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
+				uint8_t * base = IOSurfaceGetBaseAddress(surface);
+				uint64_t in[2] = { (uint64_t)(uintptr_t)base, (uint64_t)len }, out[3 + 2 * 4];
+				size_t osz = sizeof(out);
+				kern_return_t kr;
+
+				memset(out, 0, sizeof(out));
+				kr = base != NULL ? IOConnectCallStructMethod(gConn, kLavSegs, in, sizeof(in), out, &osz) : kIOReturnError;
+				IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+				if (kr == KERN_SUCCESS && out[0] == 1 && out[2] == len && out[3] != 0 &&
+				    (out[3] & 63) == 0 && out[3] + out[4] <= 0x100000000ULL) {
+					o = makeObject(gTextureClass, sizeof(struct texstate));
+					if (o != nil) {
+						st = STATE(o, struct texstate);
+						memset(st, 0, sizeof(*st));
+						st->surface = (IOSurfaceRef)CFRetain(surface);
+						st->b.slab = -1;
+						st->b.gpu = out[3];
+						st->b.cpu = base;
+						st->b.len = alloc;
+						st->b.cached = 1;
+						st->width = (uint32_t)w;
+						st->height = (uint32_t)h;
+						st->format = (uint32_t)fmt;
+						st->bpp = pf->bpp;
+						st->type = (uint32_t)type;
+						st->pitch = (uint32_t)sp;
+						st->usage = msgU(desc, "usage");
+						st->storage = msgU(desc, "storageMode");
+						st->directSurface = 1;
+						st->synced = 1;
+						lavlog("ZERO-COPY texture over IOSurface id %u %llux%llu, pitch %zu, at GPU %#llx",
+						    (unsigned)IOSurfaceGetID(surface), (unsigned long long)w, (unsigned long long)h,
+						    sp, (unsigned long long)out[3]);
+						return o;
+					}
+				}
+			}
+		}
+	}
 	o = deviceNewTexture(self, cmd, desc);
 	if (o == nil) {
 		return nil;
@@ -1182,9 +1240,11 @@ texDealloc(id self, __unused SEL _cmd)
 	struct texstate * st = STATE(self, struct texstate);
 	struct objc_super sup = { self, class_getSuperclass(gTextureClass) };
 
-	pthread_mutex_lock(&gGPULock);
-	lavBufFree(&st->b);
-	pthread_mutex_unlock(&gGPULock);
+	if (!st->directSurface) {
+		pthread_mutex_lock(&gGPULock);
+		lavBufFree(&st->b);
+		pthread_mutex_unlock(&gGPULock);
+	}
 	if (st->surface != NULL) {
 		CFRelease(st->surface);
 	}
@@ -2064,7 +2124,7 @@ cbRenderEncoder(id self, __unused SEL _cmd, id passdesc)
 	re->scissor[2] = ts->width;
 	re->scissor[3] = ts->height;
 	re->front_cw = 1;
-	if (msgU(att, "loadAction") == 1 && ts->surface != NULL && !ts->synced) {
+	if (msgU(att, "loadAction") == 1 && ts->surface != NULL && !ts->synced && !ts->directSurface) {
 		surfaceCopy(ts, NO);
 	}
 	if (msgU(att, "loadAction") == 2) {
@@ -2699,7 +2759,7 @@ runDraw(struct op * op)
 
 			const struct pfmt * pf = pfmtOf(ts->format);
 
-			if (ts->surface != NULL && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
+			if (ts->surface != NULL && !ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
 				/* a texture over an IOSurface that is only sampled (a glyph atlas): its pixels live in the surface, bring them in */
 				uint64_t tc0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 
@@ -2710,6 +2770,9 @@ runDraw(struct op * op)
 				ts->copiedGen = gCommitGen;
 				surfaceCopy(ts, NO);
 				gTCopy += clock_gettime_nsec_np(CLOCK_MONOTONIC) - tc0;
+			} else if (ts->directSurface && ts != t && (size_t)ts->height * ts->pitch <= (1u << 20) && (ts->copiedGen != gCommitGen || gNoBatch)) {
+				ts->copiedGen = gCommitGen;
+				texCpuDoneRows(ts, 0, ts->height);
 			}
 			r->tex[i] = (struct lav5_tex){ ts->b.gpu, ts->width, ts->height, ts->pitch, pf != NULL ? pf->bgra : 0, 1,
 			    pf != NULL ? pf->tfmt : 0, pf != NULL ? pf->nch : 4, pf != NULL ? pf->alpha_only : 0, ts->type == 0,

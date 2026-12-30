@@ -134,16 +134,16 @@ restore(struct st * s)
 	set(s, REG_A5XX_SP_VS_CONFIG_MAX_CONST, 0);
 	set(s, REG_A5XX_SP_FS_CONFIG_MAX_CONST, 0);
 	zeros(s, REG_A5XX_UNKNOWN_E292, 2);
-	set(s, REG_A5XX_RB_MODE_CNTL, 0x44);
-	set(s, REG_A5XX_RB_DBG_ECO_CNTL, 0x00100000 | ((lav5_exp() & 1) ? 0x200u : 0));      /* bit 9: DP2 workaround (kgsl a5xx_start) */
+	set(s, REG_A5XX_RB_MODE_CNTL, 0x46);                                          /* preserve A506 hbb=1 (bit 1) from step7_hw_init */
+	set(s, REG_A5XX_RB_DBG_ECO_CNTL, 0x00100200);                                 /* keep bit 9 DP2 workaround (kgsl a5xx_start / step7_hw_init) */
 	set(s, REG_A5XX_VFD_MODE_CNTL, 0);
 	set(s, REG_A5XX_PC_MODE_CNTL, 0x1f);
 	set(s, REG_A5XX_SP_MODE_CNTL, 0x1e);
 	set(s, REG_A5XX_SP_DBG_ECO_CNTL, 0x40000800);
-	set(s, REG_A5XX_TPL1_MODE_CNTL, 0x544);
+	set(s, REG_A5XX_TPL1_MODE_CNTL, 0x5c4);                                       /* preserve A506 hbb=1 (bit 7) from step7_hw_init */
 	pkt4(s, REG_A5XX_HLSQ_TIMEOUT_THRESHOLD_0, 2);
 	out(s, 0x80); out(s, 0);
-	set(s, REG_A5XX_VPC_DBG_ECO_CNTL, 0x400);
+	set(s, REG_A5XX_VPC_DBG_ECO_CNTL, 0x00800400);                                /* preserve bit 23 LMLOADKILL_DISABLE from step7_hw_init */
 	set(s, REG_A5XX_HLSQ_MODE_CNTL, 1);
 	set(s, REG_A5XX_VPC_MODE_CNTL, 0);
 	pkt7(s, CP_SET_DRAW_STATE, 3);
@@ -460,12 +460,40 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	restore(s);
 	pkt7(s, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
 	out(s, 0);
+	{
+		/* Framebuffer-fetch barrier (per freedreno-darwin.patch): flush RB/CCU and invalidate UCHE
+		 * before a draw that reads the render target via TPL1, preventing stale/black triangles. */
+		int uses_fb_fetch = 0;
+
+		for (unsigned q = 0; q < 32; q++) {
+			if (fs->fb_target[q] != 0) {
+				uses_fb_fetch = 1;
+				break;
+			}
+		}
+		if (uses_fb_fetch) {
+			wfi(s);
+			pkt7(s, CP_EVENT_WRITE, 4);
+			out(s, PC_CCU_FLUSH_COLOR_TS);
+			out(s, (uint32_t)r->flush_gpu);
+			out(s, (uint32_t)(r->flush_gpu >> 32));
+			out(s, 0xc0c0c0c2);
+			wfi(s);
+			pkt4(s, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
+			out(s, 0);
+			out(s, 0);
+			out(s, 0);
+			out(s, 0);
+			out(s, 0x12);
+			wfi(s);
+		}
+	}
 	pkt7(s, CP_EVENT_WRITE, 1);
 	out(s, PC_CCU_INVALIDATE_COLOR);
 	set(s, REG_A5XX_PC_POWER_CNTL, 1);
 	set(s, REG_A5XX_VFD_POWER_CNTL, 1);
 	wfi(s);
-	set(s, REG_A5XX_RB_CCU_CNTL, (lav5_exp() & 2) ? 0x08000000 : 0x10000000);
+	set(s, REG_A5XX_RB_CCU_CNTL, (lav5_exp() & 2) ? 0x10000000 : 0x08000000);     /* A506 128 KiB GMEM default; bit 2 flips to A512 */
 	set(s, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_WIDTH(0) | A5XX_RB_CNTL_HEIGHT(0) | A5XX_RB_CNTL_BYPASS);
 	pkt4(s, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
 	out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) | A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));

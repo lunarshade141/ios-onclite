@@ -91,7 +91,7 @@ static pthread_mutex_t gGPULock = PTHREAD_MUTEX_INITIALIZER;
 #define STREAM_WORDS    4096u
 static void lavProbeBatch(void);
 #define BATCH_WORDS     8192u       /* the words of the queued draws: they go out as one stream, [0, 32 KB) of gStream */
-#define LAV_BAND_ROWS   400u        /* rows of a draw per submit */
+#define LAV_BAND_ROWS   1280u       /* rows of a draw per submit (2 bands max at 2436p; cuts 7x overhead & top-400 seam) */
 #define SCRATCH_OFFSET  0x8000u
 
 static BOOL

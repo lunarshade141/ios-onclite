@@ -110,7 +110,7 @@ index a62416c..3f17510 100644
 +	PE_parse_boot_argn("onclite_native", &native, sizeof(native));
 +	fWidth = native ? 720 : SWEET_FB_LOGICAL_W;
 +	fHeight = native ? 1520 : SWEET_FB_LOGICAL_H;
-+	fRowBytes = fWidth * 4;
++	fRowBytes = (fWidth * 4 + 127) & ~127u; /* 128-byte aligned (4608 @ 1125p): matches IOSurface/Adreno zero-copy */
 +	if ((uint64_t)fRowBytes * fHeight > reg[1]) {
 +		IOLog("ONCLITE FB: shadow region 0x%llx too small\n", reg[1]);
 +		return false;

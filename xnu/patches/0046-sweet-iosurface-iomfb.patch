@@ -116,7 +116,7 @@
 +#endif /* _SWEET_SURFACE_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,896 @@
 +/*
 + * Built-in IOSurface for SWEET.
 + *
@@ -793,8 +793,32 @@
 +	ret = sweet_surface_layout(s, props);
 +	if (ret == kIOReturnSuccess) {
 +		IOBufferMemoryDescriptor *mem = NULL;
++		IOOptionBits mapCache = kIOMapDefaultCache;
 +		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 +		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++#if defined(ONCLITE)
++			/* Compositor single-plane RGBA surfaces: allocate physically contiguous below 4 GB
++			 * so LavenderMetal can render directly into the IOSurface and MDP5 VIG0 can scan it out
++			 * with zero CPU/GPU copies. Fall back to ordinary wired pages if fragmented. */
++			if (s->bytesPerElement == 4 && s->planeCount == 0 && s->width >= 700 && s->height >= 1280) {
++				IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++				    kernel_task,
++				    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapCopybackCache | kIOMemoryKernelUserShared,
++				    ((uint64_t)s->allocSize + (uint64_t)page_size - 1) & ~((uint64_t)page_size - 1),
++				    0x00000000FFFFF000ULL);
++				if (cmem != NULL) {
++					IOByteCount seg = 0;
++					addr64_t first = cmem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++					if (first != 0 && (first & 63) == 0 && seg >= s->allocSize && first + s->allocSize <= 0x100000000ULL) {
++						mem = cmem;
++						mapCache = kIOMapCopybackCache;
++					} else {
++						cmem->release();
++					}
++				}
++			}
++			if (mem == NULL)
++#endif
 +			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 +			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
 +		}
@@ -804,7 +828,7 @@
 +		} else {
 +			bzero(mem->getBytesNoCopy(), s->allocSize);
 +			s->memory = mem;
-+			s->mapCache = kIOMapDefaultCache;
++			s->mapCache = mapCache;
 +			if (!sweet_surface_publish(s)) {
 +				ret = kIOReturnNoResources;
 +			}
