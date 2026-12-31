@@ -1,0 +1,56 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -108,7 +108,13 @@
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ /* Canvas mapping for the USB screenshot responder (bsd/dev/sweet_usb.c). */
+-extern "C" { vm_offset_t onclite_canvas_va; uint32_t onclite_canvas_bytes; }
++extern "C" {
++vm_offset_t onclite_canvas_va;
++uint32_t onclite_canvas_bytes;
++bool vince_gpu_ready(void);
++uint32_t vince_gpu_last(void);
++bool vince_gpu_done(uint32_t fence);
++}
+ 
+ #define ONC_DSI0_PA                     0x01a94000UL    /* live DT mdss_dsi_ctrl0 dsi_ctrl */
+ 
+@@ -333,6 +339,23 @@
+ 	if (!fZeroOn || fZVig == NULL || fZCtl == NULL || pa == 0) {
+ 		return;
+ 	}
++	static int gpuSync = -1;
++	if (gpuSync < 0) {
++		uint32_t v = 0;
++		gpuSync = (PE_parse_boot_argn("onclite_sync", &v, sizeof(v)) && v != 0) ? 1 : 0;
++	}
++	if (gpuSync == 1 && vince_gpu_ready()) {
++		uint32_t fence = vince_gpu_last();
++		uint64_t t0 = mach_absolute_time();
++		while (!vince_gpu_done(fence)) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			if (ns >= 20000000ULL) {
++				break;
++			}
++			IODelay(25);
++		}
++	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	if (!fZeroProg) {
+ 		uint32_t w = fWidth, h = fHeight;
+@@ -596,6 +619,14 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++#if defined(ONCLITE)
++	{
++		uint32_t sync = 0;
++		if (PE_parse_boot_argn("onclite_sync", &sync, sizeof(sync)) && sync != 0) {
++			setProperty("RedwoodWaitsForGPU", true);
++		}
++	}
++#endif
+ 	registerService();
+ #if defined(ONCLITE)
+ 	if ((fWidth == 720 && fHeight == 1520) || (fWidth == 750 && fHeight == 1624)) {
