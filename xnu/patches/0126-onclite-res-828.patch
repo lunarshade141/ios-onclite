@@ -1,0 +1,31 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -200,6 +200,9 @@
+ 	if (res == 750) {
+ 		fWidth = 750;
+ 		fHeight = 1624;
++	} else if (res == 828) {
++		fWidth = 828;
++		fHeight = 1792;
+ 	} else {
+ 		fWidth = native ? 720 : SWEET_FB_LOGICAL_W;
+ 		fHeight = native ? 1520 : SWEET_FB_LOGICAL_H;
+@@ -350,7 +353,7 @@
+ 		while (!vince_gpu_done(fence)) {
+ 			uint64_t ns = 0;
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-			if (ns >= 20000000ULL) {
++			if (ns >= 50000000ULL) {
+ 				break;
+ 			}
+ 			IODelay(25);
+@@ -628,8 +631,8 @@
+ 	}
+ #endif
+ 	registerService();
+ #if defined(ONCLITE)
+-	if ((fWidth == 720 && fHeight == 1520) || (fWidth == 750 && fHeight == 1624)) {
++	if ((fWidth == 720 && fHeight == 1520) || (fWidth == 750 && fHeight == 1624) || (fWidth == 828 && fHeight == 1792)) {
+ 		fLogicalW = fWidth;
+ 		fLogicalH = fHeight;
+ 	}

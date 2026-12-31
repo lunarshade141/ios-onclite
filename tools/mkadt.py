@@ -86,7 +86,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res750=False):
+def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res750=False, res828=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     if onclite:
@@ -237,8 +237,8 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(750 if (onclite and res750) else (720 if (onclite and native) else 1125))),
-            ('canvas-height', u32(1624 if (onclite and res750) else (1520 if (onclite and native) else 2436))),
+            ('canvas-width', u32(828 if (onclite and res828) else (750 if (onclite and res750) else (720 if (onclite and native) else 1125)))),
+            ('canvas-height', u32(1792 if (onclite and res828) else (1624 if (onclite and res750) else (1520 if (onclite and native) else 2436)))),
         ])])
 
     fbcon = node('sweet-fbcon', [
@@ -282,6 +282,12 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res
                 patched.append((k, cstr('sRGB')))
             elif k == 'oled-display':
                 patched.append((k, u32(0)))
+            elif (res750 or res828) and k == 'artwork-scale-factor':
+                patched.append((k, u32(2)))
+            elif res828 and k == 'artwork-device-subtype':
+                patched.append((k, u32(1792)))
+            elif res750 and k == 'artwork-device-subtype':
+                patched.append((k, u32(1624)))
             else:
                 patched.append((k, v))
         product_props = patched
@@ -299,10 +305,10 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res
         panel = node('onclite-panel', [ph(), ('reg', u64(ONC_PANEL_BASE, ONC_PANEL_SIZE))])
         return node('device-tree', [
             ph(),
-            ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,onclite') + cstr('qcom,sdm632') + cstr('AppleARM')),
-            ('model', cstr('iPhone10,3')),
-            ('target-type', cstr('D22')),
-            ('target-sub-type', cstr('D22AP')),
+            ('compatible', cstr('N841AP' if res828 else 'D22AP') + cstr('iPhone11,8' if res828 else 'iPhone10,3') + cstr('xiaomi,onclite') + cstr('qcom,sdm632') + cstr('AppleARM')),
+            ('model', cstr('iPhone11,8' if res828 else 'iPhone10,3')),
+            ('target-type', cstr('N841' if res828 else 'D22')),
+            ('target-sub-type', cstr('N841AP' if res828 else 'D22AP')),
             ('manufacturer', cstr('Apple Inc.')),
             ('#address-cells', u32(2)),
             ('#size-cells', u32(2)),
@@ -324,7 +330,7 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, onclite='--onclite' in sys.argv, native='--native' in sys.argv, res750='--750' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, onclite='--onclite' in sys.argv, native='--native' in sys.argv, res750='--750' in sys.argv, res828='--828' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

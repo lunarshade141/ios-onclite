@@ -20,6 +20,7 @@ O=onclite/out
 ADT_FLAGS="--onclite"
 case " $* " in *" onclite_native=1 "*) ADT_FLAGS="$ADT_FLAGS --native" ;; esac
 case " $* " in *" onclite_res=750 "*) ADT_FLAGS="$ADT_FLAGS --750" ;; esac
+case " $* " in *" onclite_res=828 "*) ADT_FLAGS="$ADT_FLAGS --828" ;; esac
 python3 -I tools/mkadt.py $O/onclite.adt $ADT_FLAGS
 python3 -I tools/mkpayload.py "$K" $O/onclite.adt $O/payload-$NAME.bin --cmdline "$ARGS" ${RD:+--ramdisk "$RD"}
 onclite/shim/build.sh $O/payload-$NAME.bin >/dev/null
