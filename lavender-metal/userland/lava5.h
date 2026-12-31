@@ -94,6 +94,7 @@ struct lav5_stage {
 	uint32_t need_pixlod, has_kill, writes_pos;
 	uint8_t fb_target[32];      /* per texture unit: n + 1 when the stage reads colour attachment n there (framebuffer fetch), else 0 */
 	uint32_t ntexslots;         /* texture units the stage uses (the fetch units included) */
+	uint32_t ssbo_base;         /* fragment stage: offset in the shared SB4_SSBO table (= vertex stage's num_ssbos) */
 };
 
 struct lav5_link {

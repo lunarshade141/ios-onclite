@@ -161,7 +161,7 @@ static void flatten(const Kernel& c, const std::vector<Resource>& resources, str
     }
 }
 
-static void flatten_stage(const Stage& s, const std::vector<Resource>& resources, struct lav5_stage* out)
+static void flatten_stage(const Stage& s, const std::vector<Resource>& resources, struct lav5_stage* out, uint32_t iboBase = 0)
 {
     flatten(s.k, resources, &out->k);
     out->is_fragment = s.kind == kStageFragment;
@@ -198,10 +198,12 @@ static void flatten_stage(const Stage& s, const std::vector<Resource>& resources
     out->writes_pos = s.writesPos;
     out->ntexslots = s.k.numTextureSlots;
     for (uint32_t i = 0; i < 32 && i < kMaxTextureSlots; i++) out->fb_target[i] = s.k.textures[i].fbTarget;
+    out->ssbo_base = iboBase;
 }
 
 static std::unique_ptr<CompiledStage> stage_of(struct lavcc_lib* l, const char* name, uint8_t type, std::string* why,
-                                               const FunctionConstants& constants = {}, const KnownBuffer* known = nullptr)
+                                               const FunctionConstants& constants = {}, const KnownBuffer* known = nullptr,
+                                               uint32_t iboBase = 0)
 {
     const MetalFunction* fn = l->lib.find(name);
     if (!fn) { *why = std::string("no function ") + name; return nullptr; }
@@ -209,7 +211,7 @@ static std::unique_ptr<CompiledStage> stage_of(struct lavcc_lib* l, const char* 
     const uint8_t* bc = nullptr;
     uint64_t n = 0;
     if (!l->lib.bitcode(*fn, &bc, &n)) { *why = std::string("no bitcode for ") + name; return nullptr; }
-    return compileStage(bc, n, why, constants, 0, known);
+    return compileStage(bc, n, why, constants, iboBase, known);
 }
 
 extern "C" int lavcc_compile_program_c(struct lavcc_lib* lv, const char* vname, const struct lavcc_const* vc, unsigned nvc,
@@ -272,15 +274,15 @@ static int compile_program(struct lavcc_lib* lv, const char* vname, const struct
     for (unsigned i = 0; i < nfc; i++) fconsts.push_back({fc[i].index, fc[i].bits});
     auto v = stage_of(lv, vname, MetalFunction::kVertex, &w, vconsts);
     if (!v) { snprintf(why, whysize, "vertex function: %s", w.c_str()); return 0; }
-    auto f = stage_of(lf, fname, MetalFunction::kFragment, &w, fconsts, known);
+    auto f = stage_of(lf, fname, MetalFunction::kFragment, &w, fconsts, known, v->stage.k.numSsbos);
     if (!f) { snprintf(why, whysize, "fragment function: %s", w.c_str()); return 0; }
     Linkage lk{};
     if (!render::link(v->stage, f->stage, &lk, &w)) { snprintf(why, whysize, "link: %s", w.c_str()); return 0; }
     memset(vs, 0, sizeof *vs);
     memset(fs, 0, sizeof *fs);
     memset(link, 0, sizeof *link);
-    flatten_stage(v->stage, v->resources, vs);
-    flatten_stage(f->stage, f->resources, fs);
+    flatten_stage(v->stage, v->resources, vs, v->iboBase);
+    flatten_stage(f->stage, f->resources, fs, f->iboBase);
     if (const char* dir = access("/var/tmp/lavlist", F_OK) == 0 ? "/var/tmp/lst" : nullptr) {
         mkdir(dir, 0777);
         // the ir3 disassembly of the fragment stage, for the eye (one file per compile)

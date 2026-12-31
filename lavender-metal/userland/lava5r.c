@@ -148,13 +148,13 @@ restore(struct st * s)
 	set(s, REG_A5XX_SP_VS_CONFIG_MAX_CONST, 0);
 	set(s, REG_A5XX_SP_FS_CONFIG_MAX_CONST, 0);
 	zeros(s, REG_A5XX_UNKNOWN_E292, 2);
-	set(s, REG_A5XX_RB_MODE_CNTL, 0x46);                                          /* preserve A506 hbb=1 (bit 1) from step7_hw_init */
+	set(s, REG_A5XX_RB_MODE_CNTL, 0x42);                                          /* preserve A506 hbb=1 (bits 2:1 = 1) from step7_hw_init */
 	set(s, REG_A5XX_RB_DBG_ECO_CNTL, 0x00100200);                                 /* keep bit 9 DP2 workaround (kgsl a5xx_start / step7_hw_init) */
 	set(s, REG_A5XX_VFD_MODE_CNTL, 0);
 	set(s, REG_A5XX_PC_MODE_CNTL, 0x1f);
 	set(s, REG_A5XX_SP_MODE_CNTL, 0x1e);
 	set(s, REG_A5XX_SP_DBG_ECO_CNTL, 0x40000800);
-	set(s, REG_A5XX_TPL1_MODE_CNTL, 0x5c4);                                       /* preserve A506 hbb=1 (bit 7) from step7_hw_init */
+	set(s, REG_A5XX_TPL1_MODE_CNTL, 0x4c4);                                       /* preserve A506 hbb=1 (bits 8:7 = 1) from step7_hw_init */
 	pkt4(s, REG_A5XX_HLSQ_TIMEOUT_THRESHOLD_0, 2);
 	out(s, 0x80); out(s, 0);
 	set(s, REG_A5XX_VPC_DBG_ECO_CNTL, 0x00800400);                                /* preserve bit 23 LMLOADKILL_DISABLE from step7_hw_init */
@@ -347,8 +347,8 @@ lav5_refuse_stage(const struct lav5_stage * s)
 	} else if (s->ncolor > 8) {
 		return "the fragment stage writes more than 8 colours";
 	}
-	if (s->k.num_ssbos > 16) {
-		return "the stage uses more than 16 device buffers";
+	if (s->k.num_ssbos > LAV5_MAX_BUFFERS) {
+		return "the stage uses more than 31 device buffers";
 	}
 	if (s->k.shared_size) {
 		return "the stage uses threadgroup memory";
@@ -661,7 +661,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		pkt4(s, REG_A5XX_SP_VS_OUT_REG(i), 1);
 		reg |= A5XX_SP_VS_OUT_REG_A_REGID(l->var[j].regid) | A5XX_SP_VS_OUT_REG_A_COMPMASK(l->var[j].compmask);
 		j++;
-		if (j < 32) {
+		if (j < l->cnt) {
 			reg |= A5XX_SP_VS_OUT_REG_B_REGID(l->var[j].regid) | A5XX_SP_VS_OUT_REG_B_COMPMASK(l->var[j].compmask);
 		}
 		j++;
@@ -671,10 +671,10 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		uint32_t reg = 0;
 
 		pkt4(s, REG_A5XX_SP_VS_VPC_DST_REG(i), 1);
-		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC0(j < 32 ? l->var[j].loc : 0); j++;
-		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC1(j < 32 ? l->var[j].loc : 0); j++;
-		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC2(j < 32 ? l->var[j].loc : 0); j++;
-		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC3(j < 32 ? l->var[j].loc : 0); j++;
+		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC0(j < l->cnt ? l->var[j].loc : 0); j++;
+		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC1(j < l->cnt ? l->var[j].loc : 0); j++;
+		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC2(j < l->cnt ? l->var[j].loc : 0); j++;
+		reg |= A5XX_SP_VS_VPC_DST_REG_OUTLOC3(j < l->cnt ? l->var[j].loc : 0); j++;
 		out(s, reg);
 	}
 	emit_shader_obj(s, REG_A5XX_SP_VS_OBJ_START_LO, r->vs_code, r->vs, r->vs_pvt_gpu);
@@ -781,8 +781,10 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		}
 	}
 
-	/* device buffers (emit_ssbos): one table shared by the stages, sizes then addresses; slot i is Metal's buffer index i */
+	/* device buffers (emit_ssbos): one table shared by the stages, sizes then addresses;
+	 * fragment stage slots start at fs->ssbo_base (compileStage iboBase = vs->k.num_ssbos) */
 	{
+		unsigned fs_base = fs->ssbo_base;
 		unsigned n = vs->k.num_ssbos > fs->k.num_ssbos ? vs->k.num_ssbos : fs->k.num_ssbos;
 
 		if (n > 0) {
@@ -792,8 +794,14 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 			out(s, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) | CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
 			out(s, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
 			for (i = 0; i < n; i++) {
-				const struct lav5_binding * b = i < vs->k.num_ssbos && r->vs_buf[i].gpu ? &r->vs_buf[i] : &r->fs_buf[i];
-				uint64_t sz = b->gpu != 0 ? b->bytes : 4;
+				const struct lav5_binding * b = NULL;
+
+				if (i < vs->k.num_ssbos) {
+					b = &r->vs_buf[i];
+				} else if (i >= fs_base && (i - fs_base) < LAV5_MAX_BUFFERS) {
+					b = &r->fs_buf[i - fs_base];
+				}
+				uint64_t sz = (b != NULL && b->gpu != 0) ? b->bytes : 4;
 
 				out(s, A5XX_SSBO_1_0_WIDTH((uint32_t)sz & 0xffff));
 				out(s, A5XX_SSBO_1_1_HEIGHT((uint32_t)(sz >> 16)));
@@ -804,8 +812,14 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 			out(s, CP_LOAD_STATE4_1_STATE_TYPE(ST4_UBO) | CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
 			out(s, CP_LOAD_STATE4_2_EXT_SRC_ADDR_HI(0));
 			for (i = 0; i < n; i++) {
-				const struct lav5_binding * b = i < vs->k.num_ssbos && r->vs_buf[i].gpu ? &r->vs_buf[i] : &r->fs_buf[i];
-				uint64_t a = b->gpu != 0 ? b->gpu : r->hole_gpu;
+				const struct lav5_binding * b = NULL;
+
+				if (i < vs->k.num_ssbos) {
+					b = &r->vs_buf[i];
+				} else if (i >= fs_base && (i - fs_base) < LAV5_MAX_BUFFERS) {
+					b = &r->fs_buf[i - fs_base];
+				}
+				uint64_t a = (b != NULL && b->gpu != 0) ? b->gpu : r->hole_gpu;
 
 				out(s, (uint32_t)a);
 				out(s, (uint32_t)(a >> 32));
