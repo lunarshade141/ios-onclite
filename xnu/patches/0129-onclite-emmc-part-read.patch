@@ -1,0 +1,100 @@
+--- a/bsd/dev/onclite_emmc.c
++++ b/bsd/dev/onclite_emmc.c
+@@ -1196,6 +1196,46 @@
+ 	onclite_keys_init();
+ 	/* As sweet_ufs.c: USB probe (sweetusb=1) / ue0 + live log (sweetusb=2). */
+ 	sweet_usb_probe();
++	extern void onclite_wifi_init(void);
++	onclite_wifi_init();
++	return 0;
++}
++
++int onclite_emmc_find_part(const char *name, uint64_t *out_lba, uint64_t *out_blocks);
++int onclite_emmc_read_abs(uint64_t lba, uint32_t count, void *dst);
++
++int
++onclite_emmc_find_part(const char *name, uint64_t *out_lba, uint64_t *out_blocks)
++{
++	if (!se.ready || name == NULL || out_lba == NULL || out_blocks == NULL) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&onclite_emmc_lock);
++	int err = emmc_gpt(name, false, out_lba, out_blocks);
++	lck_mtx_unlock(&onclite_emmc_lock);
++	return err;
++}
++
++int
++onclite_emmc_read_abs(uint64_t lba, uint32_t count, void *dst)
++{
++	if (!se.ready || dst == NULL || count == 0) {
++		return EINVAL;
++	}
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t done = 0;
++	lck_mtx_lock(&onclite_emmc_lock);
++	while (done < count) {
++		uint32_t chunk = MIN(count - done, (uint32_t)(BOUNCE_SIZE / EMMC_BLOCK));
++		int err = emmc_read_blocks(lba + done, chunk);
++		if (err != 0) {
++			lck_mtx_unlock(&onclite_emmc_lock);
++			return err;
++		}
++		memcpy(out + (size_t)done * EMMC_BLOCK, (const void *)(se.dma + DMA_BOUNCE), (size_t)chunk * EMMC_BLOCK);
++		done += chunk;
++	}
++	lck_mtx_unlock(&onclite_emmc_lock);
+ 	return 0;
+ }
+ 
+--- a/bsd/dev/vince_adreno.c
++++ b/bsd/dev/vince_adreno.c
+@@ -30,6 +30,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <kern/locks.h>
+ #include <arm/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_param.h>
+@@ -237,13 +238,18 @@
+ }
+ 
+ /* SCM ARM SMC primitive (the legacy "x1 = argument info" form; an interrupted call resumes with x0 = 1) */
+-static int32_t
+-vince_scm_invoke(const char *desc, uint64_t fnid, uint64_t args, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t *out_answer)
++static LCK_GRP_DECLARE(onclite_scm_grp, "onclite_scm");
++static LCK_MTX_DECLARE(onclite_scm_lock, &onclite_scm_grp);
++
++/* SCM ARM SMC primitive (serialized for GPU + WCNSS PAS calls) */
++int32_t
++onclite_scm_invoke(const char *desc, uint64_t fnid, uint64_t args, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t *out_answer)
+ {
+ 	uint64_t session = 0;
+ 	int i;
+ 	int resumes = 0;
+ 
++	lck_mtx_lock(&onclite_scm_lock);
+ 	for (i = 0; i < 400; i++) {
+ 		register uint64_t x0 __asm__("x0") = (i == 0 ? fnid : SCM_INTERRUPTED);
+ 		register uint64_t x1 __asm__("x1") = args;
+@@ -276,11 +282,19 @@
+ 			printf("adreno: %s resumed %d times, ret=%d ans=%#llx\n",
+ 			    desc, resumes, (int32_t)x0, x1);
+ 		}
++		lck_mtx_unlock(&onclite_scm_lock);
+ 		return (int32_t)x0;
+ 	}
+ 
++	lck_mtx_unlock(&onclite_scm_lock);
+ 	printf("adreno: %s SMC yield loop timed out after 400 iterations\n", desc);
+ 	return -1;
++}
++
++static int32_t
++vince_scm_invoke(const char *desc, uint64_t fnid, uint64_t args, uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t *out_answer)
++{
++	return onclite_scm_invoke(desc, fnid, args, arg0, arg1, arg2, out_answer);
+ }
+ 
+ 
