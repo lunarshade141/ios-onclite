@@ -1,0 +1,205 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -890,6 +890,9 @@
+ 		sweet_surf_log_once("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
++	case 6: /* WrapClientImage: fail cleanly instead of returning a zeroed client */
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnUnsupported;
+ 	default:
+ 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
+ 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -623,7 +623,10 @@
+ 	if (gLavLock == NULL) {
+ 		gLavLock = IOLockAlloc();
+ 	}
+-	lavPoolInit();
++	uint32_t lavOn = 0;
++	if (PE_parse_boot_argn("lavmetal", &lavOn, sizeof(lavOn)) && lavOn != 0) {
++		lavPoolInit();
++	}
+ 	IOService *provider = IOService::getPlatform();
+ 	LavenderGPU *gpu = OSTypeAlloc(LavenderGPU);
+ 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -16,6 +16,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include "SweetSurface.h"
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+@@ -46,8 +47,11 @@
+ 	kMsmSubmitQueueNew      = 0x4a,
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
++	kRedwoodGpuSurface      = 0x7e,
+ };
+ 
++#define kRedwoodGpuDescribe 0xffffffffu
++
+ struct msm_timespec {
+ 	int64_t seconds, nanoseconds;
+ };
+@@ -103,6 +107,12 @@
+ struct drm_gem_close {
+ 	uint32_t handle, pad;
+ };
++struct redwood_surface {
++	uint32_t surface, handle;
++	uint64_t size;
++	uint32_t offset, row_bytes;
++	uint32_t width, height, pixel_format, planes;
++};
+ 
+ #define GPU_BUFFERS 1024
+ #define GPU_BUFFER_MAX (256ull << 20)
+@@ -114,6 +124,8 @@
+ 	uint64_t size;
+ 	uint32_t flags;
+ 	bool pooled;
++	SweetSurface *surface;  /* imported IOSurface (zero-copy) */
++	IOOptionBits mapCache;  /* user mapping cache mode for imported surface */
+ 	IOMemoryMap *kmap;      /* vincecache=1: cacheable kernel mapping for dc civac */
+ };
+ 
+@@ -156,7 +168,20 @@
+ static void
+ cacheSync(struct gpu_buffer *b)
+ {
+-	if (!cacheMode() || !b->pooled || b->memory == NULL) {
++	if (!cacheMode() || b->memory == NULL) {
++		return;
++	}
++	if (b->surface != NULL) {
++		if (b->mapCache != kIOMapCopybackCache) {
++			return;
++		}
++		vm_offset_t sva = (vm_offset_t)b->surface->kernelAddress();
++		if (sva != 0) {
++			gpu_dcache_civac(sva, b->size);
++		}
++		return;
++	}
++	if (!b->pooled) {
+ 		return;
+ 	}
+ 	if (b->kmap == NULL) {
+@@ -324,6 +349,7 @@
+ 	IOReturn gemNew(struct msm_gem_new *request);
+ 	IOReturn gemInfo(struct msm_gem_info *request);
+ 	IOReturn submit(struct msm_gem_submit *request);
++	IOReturn importSurface(struct redwood_surface *request);
+ 	void freeBuffer(struct gpu_buffer *b);
+ 
+ 	task_t fTask;
+@@ -367,6 +393,10 @@
+ 		b->memory->release();
+ 		b->memory = NULL;
+ 	}
++	if (b->surface != NULL) {
++		b->surface->release();
++		b->surface = NULL;
++	}
+ 	bzero(b, sizeof(*b));
+ }
+ 
+@@ -568,6 +598,66 @@
+ }
+ 
+ IOReturn
++VinceGPUUserClient::importSurface(struct redwood_surface *request)
++{
++	SweetSurface *s = sweet_surface_copy(request->surface);
++	if (s == NULL || s->memory == NULL) {
++		OSSafeReleaseNULL(s);
++		return kIOReturnNotFound;
++	}
++	if (s->pixelFormat != 0x42475241u /* 'BGRA' */ || s->planeCount != 0 ||
++	    s->allocSize == 0 || (s->bytesPerRow % 64u) != 0) {
++		s->release();
++		return kIOReturnUnsupported;
++	}
++	IOByteCount segLen = 0;
++	addr64_t phys = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++	if (phys == 0 || segLen < s->allocSize || phys + s->allocSize > 0x100000000ULL) {
++		s->release();
++		return kIOReturnUnsupported;
++	}
++	request->size = s->allocSize;
++	request->offset = s->offset;
++	request->row_bytes = s->bytesPerRow;
++	request->width = s->width;
++	request->height = s->height;
++	request->pixel_format = s->pixelFormat;
++	request->planes = s->planeCount;
++	if (request->handle == kRedwoodGpuDescribe) {
++		s->release();
++		return kIOReturnSuccess;
++	}
++
++	IOLockLock(gGPULock);
++	struct gpu_buffer *b = NULL;
++	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
++		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
++		if (fBuffers[h].memory == NULL) {
++			b = &fBuffers[h];
++			fNextBuffer = h + 1;
++			request->handle = h + 1;
++			break;
++		}
++	}
++	if (b != NULL) {
++		bzero(b, sizeof(*b));
++		s->memory->retain();
++		b->memory = s->memory;
++		b->surface = s;
++		b->address = phys;
++		b->size = s->allocSize;
++		b->mapCache = s->mapCache;
++		b->pooled = false;
++	}
++	IOLockUnlock(gGPULock);
++	if (b == NULL) {
++		s->release();
++		return kIOReturnNoMemory;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
+ VinceGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+ 	struct gpu_buffer *b;
+@@ -578,7 +668,7 @@
+ 	if (b != NULL && b->memory != NULL) {
+ 		b->memory->retain();
+ 		*memory = b->memory;
+-		*options = b->pooled ? (cacheMode() ? kIOMapCopybackCache : kIOMapWriteCombineCache) : 0;
++		*options = b->surface != NULL ? b->mapCache : (b->pooled ? (cacheMode() ? kIOMapCopybackCache : kIOMapWriteCombineCache) : kIOMapWriteCombineCache);
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gGPULock);
+@@ -600,6 +690,7 @@
+ 		struct msm_submitqueue queue;
+ 		struct msm_submitqueue_query query;
+ 		struct drm_gem_close close;
++		struct redwood_surface surface;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct gpu_buffer *b;
+@@ -663,6 +754,9 @@
+ 			copyout(&zero, (user_addr_t)r.query.data, sizeof(zero));
+ 		}
+ 		break;
++	case kRedwoodGpuSurface:
++		ret = (size < sizeof(r.surface)) ? kIOReturnBadArgument : importSurface(&r.surface);
++		break;
+ 	case kDrmGemClose:
+ 		IOLockLock(gGPULock);
+ 		b = buffer(r.close.handle);
