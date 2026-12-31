@@ -1,0 +1,113 @@
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -575,23 +575,65 @@
+ 	return ret;
+ }
+ 
++static void
++cacheSyncNoBarrier(struct gpu_buffer *b, bool forSubmit)
++{
++	if (!cacheMode() || b->memory == NULL) {
++		return;
++	}
++	bool cleanOnly = forSubmit && cacheFastMode();
++	vm_offset_t va = 0;
++	if (b->surface != NULL) {
++		if (b->mapCache != kIOMapCopybackCache) {
++			return;
++		}
++		va = (vm_offset_t)b->surface->kernelAddress();
++	} else if (b->pooled) {
++		if (b->kmap == NULL) {
++			b->kmap = b->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache);
++			if (b->kmap == NULL) {
++				IOLog("VinceGPU: no cacheable mapping for %llu bytes\n", b->size);
++				return;
++			}
++		}
++		va = (vm_offset_t)b->kmap->getVirtualAddress();
++	} else {
++		return;
++	}
++	if (va == 0) {
++		return;
++	}
++	uint64_t line = 64, addr = va & ~(line - 1), end = va + b->size;
++	if (cleanOnly) {
++		for (; addr < end; addr += line) {
++			__asm__ volatile("dc cvac, %0" :: "r"(addr) : "memory");
++		}
++	} else {
++		for (; addr < end; addr += line) {
++			__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
++		}
++	}
++}
++
+ IOReturn
+ VinceGPUUserClient::submit(struct msm_gem_submit *request)
+ {
+ 	struct msm_gem_submit_bo *bos = NULL;
+ 	struct msm_gem_submit_cmd *cmds = NULL;
+-	uint64_t addresses[16];
+-	uint32_t words[16];
++	uint64_t *addresses = NULL;
++	uint32_t *words = NULL;
+ 	uint32_t count = 0;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+-	if (request->nr_bos == 0 || request->nr_cmds == 0 || request->nr_cmds > 16) {
++	if (request->nr_bos == 0 || request->nr_cmds == 0 || request->nr_cmds > 128) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 
+ 	bos = (struct msm_gem_submit_bo *)IOMalloc(request->nr_bos * sizeof(*bos));
+ 	cmds = (struct msm_gem_submit_cmd *)IOMalloc(request->nr_cmds * sizeof(*cmds));
+-	if (bos == NULL || cmds == NULL) {
++	addresses = (uint64_t *)IOMalloc(request->nr_cmds * sizeof(*addresses));
++	words = (uint32_t *)IOMalloc(request->nr_cmds * sizeof(*words));
++	if (bos == NULL || cmds == NULL || addresses == NULL || words == NULL) {
+ 		ret = kIOReturnNoMemory;
+ 		goto out;
+ 	}
+@@ -615,12 +657,25 @@
+ 		words[count++] = cmds[i].size / 4;
+ 	}
+ 
++	__asm__ volatile("dsb ish" ::: "memory");
+ 	for (uint32_t i = 0; i < request->nr_bos; i++) {
+-		struct gpu_buffer *bo = buffer(bos[i].handle);
++		uint32_t h = bos[i].handle;
++		bool dup = false;
++		for (uint32_t j = 0; j < i; j++) {
++			if (bos[j].handle == h) {
++				dup = true;
++				break;
++			}
++		}
++		if (dup) {
++			continue;
++		}
++		struct gpu_buffer *bo = buffer(h);
+ 		if (bo != NULL) {
+-			cacheSync(bo, true);
++			cacheSyncNoBarrier(bo, true);
+ 		}
+ 	}
++	__asm__ volatile("dsb sy" ::: "memory");
+ 	request->fence = vince_gpu_submit(addresses, words, count);
+ 	IOLockUnlock(gGPULock);
+ 
+@@ -629,6 +684,12 @@
+ 	}
+ 
+ out:
++	if (words != NULL) {
++		IOFree(words, request->nr_cmds * sizeof(*words));
++	}
++	if (addresses != NULL) {
++		IOFree(addresses, request->nr_cmds * sizeof(*addresses));
++	}
+ 	if (bos != NULL) {
+ 		IOFree(bos, request->nr_bos * sizeof(*bos));
+ 	}
