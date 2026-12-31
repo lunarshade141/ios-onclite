@@ -193,13 +193,23 @@
  	} r;
  	size_t size = args->structureInputSize;
  	struct gpu_buffer *b;
-@@ -663,6 +754,9 @@
+@@ -663,6 +754,19 @@
  			copyout(&zero, (user_addr_t)r.query.data, sizeof(zero));
  		}
  		break;
-+	case kRedwoodGpuSurface:
-+		ret = (size < sizeof(r.surface)) ? kIOReturnBadArgument : importSurface(&r.surface);
++	case kRedwoodGpuSurface: {
++		static int zeroCopy = -1;
++		if (zeroCopy < 0) {
++			uint32_t v = 0;
++			zeroCopy = (PE_parse_boot_argn("vincezero", &v, sizeof(v)) && v != 0) ? 1 : 0;
++		}
++		if (!zeroCopy) {
++			ret = kIOReturnUnsupported;
++		} else {
++			ret = (size < sizeof(r.surface)) ? kIOReturnBadArgument : importSurface(&r.surface);
++		}
 +		break;
++	}
  	case kDrmGemClose:
  		IOLockLock(gGPULock);
  		b = buffer(r.close.handle);
