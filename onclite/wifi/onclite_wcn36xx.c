@@ -10,6 +10,7 @@
  * Gated behind boot-arg onclite_wifi=1.
  */
 #include <pexpert/arm64/board_config.h>
+#include <pexpert/pexpert.h>
 
 #if defined(ONCLITE)
 
@@ -355,6 +356,10 @@ configure_wcnss_gpios(void)
 	    old[0], old[1], old[2], old[3], old[4], cur[0], cur[1], cur[2], cur[3], cur[4]);
 }
 
+#define WCNSS_PMU_IRIS_XO_READ          (1u << 9)
+#define WCNSS_PMU_IRIS_XO_READ_STS      (1u << 10)
+#define WCNSS_PRONTO_IRIS_REG_READ_OFF  0x1134u
+
 static void
 configure_iris_xo(void)
 {
@@ -364,11 +369,25 @@ configure_iris_xo(void)
 	uint32_t spare = wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF);
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF, spare | WCNSS_SPARE_NVBIN_DLND);
 
-	/* WCN3680B IRIS XO setup (48 MHz mode) */
+	/* Default to 19.2 MHz TCXO for Redmi 7 onclite (2.4 GHz WCN3615/WCN3620); override with onclite_xo=48 */
+	uint32_t xo_arg = 192u;
+	(void)PE_parse_boot_argn("onclite_xo", &xo_arg, sizeof(xo_arg));
+	bool use_48 = (xo_arg == 48u);
+
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, 0u);
 	uint32_t val = WCNSS_PMU_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_IRIS_XO_EN;
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
-	val = (val & ~WCNSS_PMU_XO_MODE_MASK) | WCNSS_PMU_XO_MODE_48;
+
+	/* Read Iris chip ID (matches onclite qcom,has-autodetect-xo) */
+	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val | WCNSS_PMU_IRIS_XO_READ);
+	int idwait = 0;
+	for (; idwait < 1000 && (wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF) & WCNSS_PMU_IRIS_XO_READ_STS); idwait++) {
+		delay(10);
+	}
+	uint32_t iris_id = wcn_rd32(gw.pmu_va, WCNSS_PRONTO_IRIS_REG_READ_OFF);
+	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
+
+	val = (val & ~WCNSS_PMU_XO_MODE_MASK) | (use_48 ? WCNSS_PMU_XO_MODE_48 : WCNSS_PMU_XO_MODE_19P2);
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
 	val |= WCNSS_PMU_IRIS_RESET;
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
@@ -387,7 +406,8 @@ configure_iris_xo(void)
 	val &= ~(WCNSS_PMU_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_IRIS_XO_CFG);
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
 	delay(20000);
-	printf("ONCLITE WIFI: IRIS XO done (pmu %#x->%#x spare %#x->%#x rwait=%d xwait=%d)\n",
+	printf("ONCLITE WIFI: IRIS XO %s MHz (id=%#x idw=%d pmu %#x->%#x spare %#x->%#x rwait=%d xwait=%d)\n",
+	    use_48 ? "48" : "19.2", iris_id, idwait,
 	    cfg_before, wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF),
 	    spare, wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF), rwait, xwait);
 }
