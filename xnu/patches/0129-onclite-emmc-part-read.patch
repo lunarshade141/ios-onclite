@@ -1,9 +1,9 @@
 --- a/bsd/dev/onclite_emmc.c
 +++ b/bsd/dev/onclite_emmc.c
-@@ -1196,6 +1196,46 @@
- 	onclite_keys_init();
- 	/* As sweet_ufs.c: USB probe (sweetusb=1) / ue0 + live log (sweetusb=2). */
+@@ -1198,6 +1198,46 @@
  	sweet_usb_probe();
+ 	extern void vince_adreno_init(void);
+ 	vince_adreno_init();
 +	extern void onclite_wifi_init(void);
 +	onclite_wifi_init();
 +	return 0;

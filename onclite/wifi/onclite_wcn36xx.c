@@ -1696,6 +1696,8 @@ onclite_wlan_address(uint8_t address[6])
 	memcpy(address, gw.mac, 6);
 }
 
+int onclite_wlan_leave(void);
+
 static int
 join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk)
 {

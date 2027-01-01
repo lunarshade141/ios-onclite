@@ -4340,7 +4340,7 @@ diff --git a/bsd/dev/onclite_wcn36xx.c b/bsd/dev/onclite_wcn36xx.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcn36xx.c
-@@ -0,0 +1,1818 @@
+@@ -0,0 +1,1820 @@
 +/*
 + * Full WCN3680B (Pronto v3) Wi-Fi driver for Redmi 7 (onclite, SDM632).
 + *
@@ -6038,6 +6038,8 @@ new file mode 100644
 +{
 +	memcpy(address, gw.mac, 6);
 +}
++
++int onclite_wlan_leave(void);
 +
 +static int
 +join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk)
