@@ -363,3 +363,26 @@
     /* We use a null software winsys since we always just render to ordinary
      * driver resources.
      */
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -93,6 +93,20 @@
+    const struct ir3_shader_variant *fp = fd5_emit_get_fp(&emit);
+ 
+    ir3_update_max_tf_vtx(ctx, vp);
++
++   /* Darwin on onclite (Adreno 506 / a5xx): mirror the a6xx fd6_draw.cc barrier
++    * for EXT_shader_framebuffer_fetch.  A draw whose fragment shader reads the
++    * framebuffer (fp->fb_read) reads through UCHE/texture cache, which can
++    * return stale pixels from prior draws (in both GMEM and sysmem) unless the
++    * CCU color cache is flushed and invalidated before the draw.
++    */
++   if (unlikely(fp->fb_read) && !ctx->batch->prev_draw_read_fb) {
++      fd5_event_write(ctx->batch, ctx->batch->draw, PC_CCU_FLUSH_COLOR_TS, true);
++      fd5_event_write(ctx->batch, ctx->batch->draw, PC_CCU_INVALIDATE_COLOR, false);
++      fd5_event_write(ctx->batch, ctx->batch->draw, CACHE_FLUSH_TS, true);
++      OUT_WFI5(ctx->batch->draw);
++   }
++   ctx->batch->prev_draw_read_fb = fp->fb_read;
+ 
+    /* do regular pass first: */
+ 
