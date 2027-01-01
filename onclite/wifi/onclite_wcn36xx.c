@@ -35,6 +35,8 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern kern_return_t pmap_enter(pmap_t pmap, vm_map_address_t v, ppnum_t pn,
+    vm_prot_t prot, vm_prot_t fault_type, unsigned int flags, boolean_t wired);
 extern void read_random(void *buffer, unsigned int numBytes);
 extern kern_return_t thread_terminate(thread_t thread);
 
