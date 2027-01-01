@@ -68,8 +68,9 @@
 #define WCNSS_SMEM_SMD_ALLOC_1          266U
 #define WCNSS_SMEM_SMD_INFO_BASE_1      138U
 #define WCNSS_SMEM_SMD_FIFO_BASE_1      202U
-#define WCNSS_SMEM_SMP2P_OUT            451U            /* master-kernel -> WCNSS */
-#define WCNSS_SMEM_SMP2P_IN             431U            /* slave-kernel <- WCNSS */
+/* msm8953.dtsi: qcom,smem = <451>, <431>; smp2p.c: INBOUND=0 (451), OUTBOUND=1 (431) */
+#define WCNSS_SMEM_SMP2P_IN             451U            /* slave-kernel <- WCNSS */
+#define WCNSS_SMEM_SMP2P_OUT            431U            /* master-kernel -> WCNSS */
 #define WCNSS_SMEM_SMSM_STATE           85U
 #define WCNSS_SMEM_SMSM_INTR_MASK       333U
 #define WCNSS_SMEM_SMSM_SIZE_INFO       419U

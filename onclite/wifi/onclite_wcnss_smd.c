@@ -394,6 +394,7 @@ wcnss_smp2p_setup_out(struct wcnss_ipc *ic)
 {
 	struct smem_item_info out_it;
 	if (smem_lookup(ic, WCNSS_SMEM_SMP2P_OUT, &out_it) != 0 || out_it.size < 20u) {
+		printf("ONCLITE WIFI: SMP2P OUT item %u missing/small\n", WCNSS_SMEM_SMP2P_OUT);
 		return;
 	}
 	volatile uint32_t *hdr = out_it.va;
@@ -411,6 +412,8 @@ wcnss_smp2p_setup_out(struct wcnss_ipc *ic)
 		hdr[9] = 0u;
 	}
 	ic->smp2p_out = hdr;
+	printf("ONCLITE WIFI: SMP2P OUT %u ready (magic=%#x valid=%u)\n",
+	    WCNSS_SMEM_SMP2P_OUT, hdr[0], (hdr[3] >> 16) & 0xffffu);
 	ipc_kick(ic, WCNSS_APCS_IPC_SMP2P_BIT);
 }
 

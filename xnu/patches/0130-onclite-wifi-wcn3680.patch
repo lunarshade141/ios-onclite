@@ -1911,7 +1911,7 @@ diff --git a/bsd/dev/onclite_wcnss_hw.h b/bsd/dev/onclite_wcnss_hw.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcnss_hw.h
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,557 @@
 +/*
 + * Live-DT- and mainline-Linux-verified hardware & protocol definitions for
 + * Redmi 7 (onclite, SDM632, PM8953, WCN3680B Pronto v3).
@@ -1982,8 +1982,9 @@ new file mode 100644
 +#define WCNSS_SMEM_SMD_ALLOC_1          266U
 +#define WCNSS_SMEM_SMD_INFO_BASE_1      138U
 +#define WCNSS_SMEM_SMD_FIFO_BASE_1      202U
-+#define WCNSS_SMEM_SMP2P_OUT            451U            /* master-kernel -> WCNSS */
-+#define WCNSS_SMEM_SMP2P_IN             431U            /* slave-kernel <- WCNSS */
++/* msm8953.dtsi: qcom,smem = <451>, <431>; smp2p.c: INBOUND=0 (451), OUTBOUND=1 (431) */
++#define WCNSS_SMEM_SMP2P_IN             451U            /* slave-kernel <- WCNSS */
++#define WCNSS_SMEM_SMP2P_OUT            431U            /* master-kernel -> WCNSS */
 +#define WCNSS_SMEM_SMSM_STATE           85U
 +#define WCNSS_SMEM_SMSM_INTR_MASK       333U
 +#define WCNSS_SMEM_SMSM_SIZE_INFO       419U
@@ -3607,7 +3608,7 @@ diff --git a/bsd/dev/onclite_wcnss_smd.c b/bsd/dev/onclite_wcnss_smd.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcnss_smd.c
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,636 @@
 +/*
 + * XNU kernel transport for Redmi 7 (onclite, SDM632) WCN3680B:
 + *   - SMEM v11 TOC lookup (reusing offsets proven in onclite_rpm.c / 0112)
@@ -4004,6 +4005,7 @@ new file mode 100644
 +{
 +	struct smem_item_info out_it;
 +	if (smem_lookup(ic, WCNSS_SMEM_SMP2P_OUT, &out_it) != 0 || out_it.size < 20u) {
++		printf("ONCLITE WIFI: SMP2P OUT item %u missing/small\n", WCNSS_SMEM_SMP2P_OUT);
 +		return;
 +	}
 +	volatile uint32_t *hdr = out_it.va;
@@ -4021,6 +4023,8 @@ new file mode 100644
 +		hdr[9] = 0u;
 +	}
 +	ic->smp2p_out = hdr;
++	printf("ONCLITE WIFI: SMP2P OUT %u ready (magic=%#x valid=%u)\n",
++	    WCNSS_SMEM_SMP2P_OUT, hdr[0], (hdr[3] >> 16) & 0xffffu);
 +	ipc_kick(ic, WCNSS_APCS_IPC_SMP2P_BIT);
 +}
 +
