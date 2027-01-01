@@ -34,7 +34,6 @@
 #include "onclite_wcnss_smd.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void read_random(void *buffer, unsigned int numBytes);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -364,6 +363,90 @@ configure_iris_xo(void)
 	delay(20000);
 }
 
+struct fw_win {
+	vm_offset_t va;
+	uint64_t    mapped_pa;
+	bool        mapped;
+};
+
+static int
+fw_win_init(struct fw_win *w)
+{
+	w->va = 0;
+	w->mapped_pa = 0;
+	w->mapped = false;
+	if (kmem_alloc(kernel_map, &w->va, PAGE_SIZE,
+	    KMA_VAONLY | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return ENOMEM;
+	}
+	return 0;
+}
+
+static void
+fw_win_unmap(struct fw_win *w)
+{
+	if (w->mapped) {
+		pmap_remove(kernel_pmap, w->va, w->va + PAGE_SIZE);
+		w->mapped = false;
+	}
+}
+
+static void
+fw_win_map_page(struct fw_win *w, uint64_t pa)
+{
+	uint64_t page_pa = pa & ~((uint64_t)PAGE_MASK);
+	if (w->mapped && w->mapped_pa == page_pa) {
+		return;
+	}
+	fw_win_unmap(w);
+	(void)pmap_enter(kernel_pmap, w->va, (ppnum_t)atop_64(page_pa),
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_NONE, VM_WIMG_WCOMB, TRUE);
+	w->mapped_pa = page_pa;
+	w->mapped = true;
+}
+
+static void
+fw_win_zero(struct fw_win *w, uint64_t pa, size_t len)
+{
+	size_t done = 0;
+	while (done < len) {
+		uint64_t cur = pa + done;
+		size_t poff = (size_t)(cur & PAGE_MASK);
+		size_t chunk = PAGE_SIZE - poff;
+		if (chunk > len - done) {
+			chunk = len - done;
+		}
+		fw_win_map_page(w, cur);
+		bzero((void *)(w->va + poff), chunk);
+		done += chunk;
+	}
+}
+
+struct fw_seg_writer {
+	struct fw_win *w;
+	uint64_t       base_pa;
+};
+
+static int
+fw_seg_write_cb(void *wctx, size_t off, const void *data, size_t len)
+{
+	struct fw_seg_writer *sw = (struct fw_seg_writer *)wctx;
+	const uint8_t *src = (const uint8_t *)data;
+	size_t done = 0;
+	while (done < len) {
+		uint64_t cur = sw->base_pa + off + done;
+		size_t poff = (size_t)(cur & PAGE_MASK);
+		size_t chunk = PAGE_SIZE - poff;
+		if (chunk > len - done) {
+			chunk = len - done;
+		}
+		fw_win_map_page(sw->w, cur);
+		memcpy((void *)(sw->w->va + poff), src + done, chunk);
+		done += chunk;
+	}
+	return 0;
+}
+
 static int
 pil_boot_wcnss(void)
 {
@@ -377,6 +460,7 @@ pil_boot_wcnss(void)
 	uint64_t ans = 0;
 	int32_t sret = onclite_scm_invoke("PIL_IS_SUPPORTED(6)", WCNSS_SCM_PIL_SUPPORTED,
 	    WCNSS_ARGS_ONE_VAL, WCNSS_PAS_ID, 0, 0, &ans);
+	printf("ONCLITE WIFI: PIL_IS_SUPPORTED(6) ret=%d ans=%#llx\n", sret, ans);
 	if (sret != 0 || ans != 1) {
 		printf("ONCLITE WIFI: PAS 6 unsupported (ret=%d ans=%#llx)\n", sret, ans);
 		return ENOTSUP;
@@ -410,44 +494,53 @@ pil_boot_wcnss(void)
 	sret = onclite_scm_invoke("PIL_INIT_IMAGE(6)", WCNSS_SCM_PIL_INIT,
 	    WCNSS_ARGS_TWO_VAL, WCNSS_PAS_ID, mdt_pa, 0, &ans);
 	kmem_free(kernel_map, mdt_va, 64u * 1024u);
+	printf("ONCLITE WIFI: PIL_INIT_IMAGE(6) ret=%d ans=%#llx\n", sret, ans);
 	if (sret != 0) {
 		printf("ONCLITE WIFI: PIL_INIT_IMAGE(6) failed (%d)\n", sret);
 		return EIO;
 	}
 	sret = onclite_scm_invoke("PIL_MEM_SETUP(6)", WCNSS_SCM_PIL_MEM_SETUP,
 	    WCNSS_ARGS_THREE_VAL, WCNSS_PAS_ID, WCNSS_FW_PA, WCNSS_FW_SIZE, &ans);
+	printf("ONCLITE WIFI: PIL_MEM_SETUP(6) ret=%d ans=%#llx\n", sret, ans);
 	if (sret != 0) {
 		printf("ONCLITE WIFI: PIL_MEM_SETUP(6) failed (%d)\n", sret);
 		return EIO;
 	}
 
-	vm_offset_t fw_va = ml_io_map_wcomb((vm_offset_t)WCNSS_FW_PA, WCNSS_FW_SIZE);
-	if (fw_va == 0) {
+	/* Stream firmware via a single 1-page VA window (avoids 7 MiB kernel_map alloc). */
+	struct fw_win fw;
+	if (fw_win_init(&fw) != 0) {
+		printf("ONCLITE WIFI: fw_win_init (1 page) failed\n");
 		return ENOMEM;
 	}
-	/* Zero entire carveout first, then stream each non-BSS segment from modem */
-	bzero((void *)fw_va, span);
+	printf("ONCLITE WIFI: loading %d Pronto segs (span=%#x) via 1-page window\n", nsegs, span);
+	fw_win_zero(&fw, WCNSS_FW_PA, span);
 	for (int i = 0; i < nsegs; i++) {
 		if (segs[i].is_bss) {
 			continue;
 		}
 		char path[32];
 		snprintf(path, sizeof(path), "image/wcnss.b%02u", segs[i].index);
+		struct fw_seg_writer sw = { .w = &fw, .base_pa = WCNSS_FW_PA + segs[i].dst_off };
 		size_t got = 0;
-		if (wcnss_fat_read_file(part_read_sec, &mctx, nblk, path,
-		    (uint8_t *)(fw_va + segs[i].dst_off), segs[i].memsz, &got) != 0) {
+		if (wcnss_fat_read_file_cb(part_read_sec, &mctx, nblk, path,
+		    fw_seg_write_cb, &sw, segs[i].memsz, &got) != 0) {
 			printf("ONCLITE WIFI: failed reading %s\n", path);
+			fw_win_unmap(&fw);
 			return ENOENT;
 		}
 	}
+	fw_win_unmap(&fw);
 	flush_dcache64((addr64_t)WCNSS_FW_PA, WCNSS_FW_SIZE, TRUE);
 	__asm__ volatile("dsb sy" ::: "memory");
 
 	wcnss_smp2p_setup_out(&gw.ipc);
 	configure_iris_xo();
 
+	printf("ONCLITE WIFI: calling PIL_AUTH_AND_RESET(6)\n");
 	sret = onclite_scm_invoke("PIL_AUTH_AND_RESET(6)", WCNSS_SCM_PIL_AUTH_RST,
 	    WCNSS_ARGS_ONE_VAL, WCNSS_PAS_ID, 0, 0, &ans);
+	printf("ONCLITE WIFI: PIL_AUTH_AND_RESET(6) ret=%d ans=%#llx\n", sret, ans);
 	if (sret != 0) {
 		printf("ONCLITE WIFI: PIL_AUTH_AND_RESET(6) failed (%d)\n", sret);
 		return EIO;

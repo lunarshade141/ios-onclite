@@ -208,9 +208,16 @@ fat_dir_find(struct fat_fs *fs, uint32_t dir_clus, bool is_fat16_root,
 	return false;
 }
 
+static int
+fat_buf_write(void *wctx, size_t off, const void *data, size_t len)
+{
+	memcpy((uint8_t *)wctx + off, data, len);
+	return 0;
+}
+
 int
-wcnss_fat_read_file(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
-    const char *path, uint8_t *out, size_t max_out, size_t *out_len)
+wcnss_fat_read_file_cb(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
+    const char *path, wcnss_write_fn write_fn, void *wctx, size_t max_out, size_t *out_len)
 {
 	struct fat_fs fs;
 	uint8_t bpb[512];
@@ -220,7 +227,7 @@ wcnss_fat_read_file(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
 	uint8_t attr = 0;
 	bool is_root;
 
-	if (read_fn == NULL || path == NULL || out == NULL || part_sectors < 16) {
+	if (read_fn == NULL || path == NULL || write_fn == NULL || part_sectors < 16) {
 		return -1;
 	}
 	memset(&fs, 0, sizeof(fs));
@@ -293,7 +300,9 @@ wcnss_fat_read_file(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
 				return -10;
 			}
 			uint32_t take = (fsize - (uint32_t)copied < 512u) ? (fsize - (uint32_t)copied) : 512u;
-			memcpy(out + copied, fs.sec, take);
+			if (write_fn(wctx, copied, fs.sec, take) != 0) {
+				return -12;
+			}
 			copied += take;
 		}
 		clus = fat_next_clus(&fs, clus);
@@ -305,6 +314,17 @@ wcnss_fat_read_file(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
 		*out_len = fsize;
 	}
 	return 0;
+}
+
+int
+wcnss_fat_read_file(wcnss_sec_read_fn read_fn, void *ctx, uint64_t part_sectors,
+    const char *path, uint8_t *out, size_t max_out, size_t *out_len)
+{
+	if (out == NULL) {
+		return -1;
+	}
+	return wcnss_fat_read_file_cb(read_fn, ctx, part_sectors, path,
+	    fat_buf_write, out, max_out, out_len);
 }
 
 /* ---- Minimal Read-Only ext4 (persist) ---- */
