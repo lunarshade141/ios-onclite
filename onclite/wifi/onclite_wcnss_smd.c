@@ -441,14 +441,20 @@ wcnss_smp2p_setup_out(struct wcnss_ipc *ic)
 		hdr[0] = WCNSS_SMP2P_MAGIC;
 		hdr[1] = 2u | (WCNSS_SMP2P_FEAT_SSR_ACK << 8);
 		hdr[2] = WCNSS_LOCAL_PID | (WCNSS_REMOTE_PID << 16);
-		hdr[3] = WCNSS_SMP2P_MAX_ENTRIES | (1u << 16);
+		hdr[3] = WCNSS_SMP2P_MAX_ENTRIES | (2u << 16);
 		hdr[4] = 0u;
-		volatile uint8_t *name = (volatile uint8_t *)(hdr + 5);
-		static const char nm[] = "master-kernel";
+		volatile uint8_t *name0 = (volatile uint8_t *)(hdr + 5);
+		static const char nm0[] = "master-kernel";
 		for (int i = 0; i < 16; i++) {
-			name[i] = i < (int)sizeof(nm) ? (uint8_t)nm[i] : 0;
+			name0[i] = i < (int)sizeof(nm0) ? (uint8_t)nm0[i] : 0;
 		}
 		hdr[9] = 0u;
+		volatile uint8_t *name1 = (volatile uint8_t *)(hdr + 10);
+		static const char nm1[] = "smp2p";
+		for (int i = 0; i < 16; i++) {
+			name1[i] = i < (int)sizeof(nm1) ? (uint8_t)nm1[i] : 0;
+		}
+		hdr[14] = 0u;
 	}
 	ic->smp2p_out = hdr;
 	printf("ONCLITE WIFI: SMP2P OUT %u ready (magic=%#x valid=%u size=%u)\n",
@@ -482,7 +488,7 @@ wcnss_smp2p_read_in(struct wcnss_ipc *ic)
 			name[k] = (char)ent[k];
 		}
 		name[16] = '\0';
-		if (strcmp(name, "slave-kernel") == 0) {
+		if (strcmp(name, "slave-kernel") == 0 || strcmp(name, "smp2p") == 0) {
 			return *(volatile const uint32_t *)(ent + 16);
 		}
 	}
@@ -511,6 +517,60 @@ wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
 		msg[n] = '\0';
 		printf("ONCLITE WIFI: diag crash(%u): %s\n", WCNSS_SMEM_CRASH_REASON, msg);
 	}
+	/* Dump SMEM global TOC items 420..511 */
+	printf("ONCLITE WIFI: diag TOC 420..511:");
+	for (uint32_t id = 420u; id < WCNSS_SMEM_TOC_ENTRIES; id++) {
+		struct smem_item_info it;
+		if (smem_lookup(ic, id, &it) == 0) {
+			printf(" %u(%uB)", id, it.size);
+		}
+	}
+	printf("\n");
+	/* Check SMEM private partition table ($TOC at SMEM_SIZE - 4096) */
+	volatile uint32_t *pt = (volatile uint32_t *)((uintptr_t)ic->smem + WCNSS_SMEM_SIZE - 4096u);
+	printf("ONCLITE WIFI: diag ptable magic=%#x ver=%#x n=%u\n", pt[0], pt[1], pt[2]);
+	if (pt[0] == 0x434f5424u) { /* "$TOC" */
+		uint32_t np = pt[2] < 16u ? pt[2] : 16u;
+		for (uint32_t i = 0; i < np; i++) {
+			volatile uint32_t *e = pt + 8u + i * 11u;
+			uint32_t h0 = e[3] & 0xffffu, h1 = (e[3] >> 16) & 0xffffu;
+			if (e[1] != 0u) {
+				printf("ONCLITE WIFI: diag ppart[%u] off=%#x sz=%#x h0=%u h1=%u\n",
+				    i, e[0], e[1], h0, h1);
+			}
+		}
+	}
+	/* Dump SMD channel names in alloc tables 13 and 266 */
+	static const uint32_t tbls[2] = { WCNSS_SMEM_SMD_ALLOC_0, WCNSS_SMEM_SMD_ALLOC_1 };
+	for (unsigned s = 0; s < 2u; s++) {
+		struct smem_item_info tbl;
+		if (smem_lookup(ic, tbls[s], &tbl) != 0) {
+			printf("ONCLITE WIFI: diag SMD tbl %u: missing\n", tbls[s]);
+			continue;
+		}
+		uint32_t cnt = tbl.size / 32u;
+		if (cnt > 64u) cnt = 64u;
+		printf("ONCLITE WIFI: diag SMD tbl %u (%uB):", tbls[s], tbl.size);
+		for (uint32_t i = 0; i < cnt; i++) {
+			volatile const uint8_t *e = (volatile const uint8_t *)tbl.va + i * 32u;
+			if (e[0] == 0) continue;
+			char nm[21];
+			for (int k = 0; k < 20; k++) {
+				uint8_t c = e[k];
+				nm[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '\0';
+			}
+			nm[20] = '\0';
+			printf(" %s", nm);
+		}
+		printf("\n");
+	}
+}
+
+bool
+wcnss_smd_channel_exists(struct wcnss_ipc *ic, const char *name)
+{
+	struct wcnss_smd_ch tmp;
+	return smd_find_channel_raw(ic, name, &tmp) == 0;
 }
 
 void

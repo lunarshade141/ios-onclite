@@ -336,6 +336,7 @@ fallback_mac:
 static void
 configure_iris_xo(void)
 {
+	uint32_t cfg_before = wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF);
 	/* Indicate NV download capability (qcom_wcnss.c) */
 	uint32_t spare = wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF);
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF, spare | WCNSS_SPARE_NVBIN_DLND);
@@ -348,19 +349,24 @@ configure_iris_xo(void)
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
 	val |= WCNSS_PMU_IRIS_RESET;
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
-	for (int i = 0; i < 10000 && (wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF) & WCNSS_PMU_IRIS_RESET_STS); i++) {
+	int rwait = 0;
+	for (; rwait < 10000 && (wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF) & WCNSS_PMU_IRIS_RESET_STS); rwait++) {
 		delay(10);
 	}
 	val &= ~WCNSS_PMU_IRIS_RESET;
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
 	val |= WCNSS_PMU_IRIS_XO_CFG;
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
-	for (int i = 0; i < 10000 && (wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF) & WCNSS_PMU_IRIS_XO_CFG_STS); i++) {
+	int xwait = 0;
+	for (; xwait < 10000 && (wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF) & WCNSS_PMU_IRIS_XO_CFG_STS); xwait++) {
 		delay(10);
 	}
 	val &= ~(WCNSS_PMU_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_IRIS_XO_CFG);
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, val);
 	delay(20000);
+	printf("ONCLITE WIFI: IRIS XO done (pmu %#x->%#x spare %#x->%#x rwait=%d xwait=%d)\n",
+	    cfg_before, wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF),
+	    spare, wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF), rwait, xwait);
 }
 
 #define FW_WIN_CHUNK   0x00100000U     /* 1 MiB (same size as working SMEM ml_io_map) */
@@ -569,9 +575,16 @@ pil_boot_wcnss(void)
 			printf("ONCLITE WIFI: Pronto FATAL during boot (smp2p=%#x)\n", bits);
 			return EIO;
 		}
+		if (t > 20 && (t % 25) == 0 && wcnss_smd_channel_exists(&gw.ipc, "WCNSS_CTRL")) {
+			printf("ONCLITE WIFI: WCNSS_CTRL appeared in SMD at t=%d ms (smp2p=%#x); proceeding!\n",
+			    t * 10, bits);
+			return 0;
+		}
 		delay_for_interval(10, NSEC_PER_MSEC);
 	}
-	printf("ONCLITE WIFI: SMP2P READY timeout (last=%#x)\n", bits);
+	printf("ONCLITE WIFI: SMP2P READY timeout (last=%#x pmu=%#x spare=%#x)\n",
+	    bits, wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF),
+	    wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF));
 	wcnss_smp2p_dump_diag(&gw.ipc);
 	return ETIMEDOUT;
 }
