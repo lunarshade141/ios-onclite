@@ -34,6 +34,7 @@ int  wcnss_ipc_init(struct wcnss_ipc *ic);
 int  wcnss_rpm_power_wcnss(struct wcnss_ipc *ic, bool on);
 void wcnss_smp2p_setup_out(struct wcnss_ipc *ic);
 uint32_t wcnss_smp2p_read_in(struct wcnss_ipc *ic);
+void wcnss_smp2p_dump_diag(struct wcnss_ipc *ic);
 void wcnss_smsm_update_apps(struct wcnss_ipc *ic, uint32_t mask, uint32_t val);
 
 int  wcnss_smd_open_channel(struct wcnss_ipc *ic, const char *name,

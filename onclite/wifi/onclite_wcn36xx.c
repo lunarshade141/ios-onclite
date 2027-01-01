@@ -572,6 +572,7 @@ pil_boot_wcnss(void)
 		delay_for_interval(10, NSEC_PER_MSEC);
 	}
 	printf("ONCLITE WIFI: SMP2P READY timeout (last=%#x)\n", bits);
+	wcnss_smp2p_dump_diag(&gw.ipc);
 	return ETIMEDOUT;
 }
 

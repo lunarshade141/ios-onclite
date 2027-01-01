@@ -110,6 +110,45 @@ smem_lookup(struct wcnss_ipc *ic, uint32_t item, struct smem_item_info *out)
 	return 0;
 }
 
+/* Allocate a global SMEM v11 item (called before Pronto leaves reset). */
+static int
+smem_alloc_global(struct wcnss_ipc *ic, uint32_t item, uint32_t size, struct smem_item_info *out)
+{
+	if (smem_lookup(ic, item, out) == 0) {
+		return 0;
+	}
+	if (item >= WCNSS_SMEM_TOC_ENTRIES) {
+		return EINVAL;
+	}
+	uint32_t sz = (size + 7u) & ~7u;
+	uint32_t free_off = ic->smem[0xc4u / 4u];
+	uint32_t avail = ic->smem[0xc8u / 4u];
+	if (free_off == 0u || avail < sz || free_off + sz > WCNSS_SMEM_SIZE) {
+		printf("ONCLITE WIFI: SMEM alloc(%u, %u) failed (free=%#x avail=%#x)\n",
+		    item, sz, free_off, avail);
+		return ENOMEM;
+	}
+	uint32_t off = WCNSS_SMEM_TOC_OFF + item * WCNSS_SMEM_TOC_ENTRY_SZ;
+	volatile uint32_t *va = (volatile uint32_t *)((uintptr_t)ic->smem + free_off);
+	for (uint32_t i = 0; i < sz / 4u; i++) {
+		va[i] = 0u;
+	}
+	dmb_osh();
+	ic->smem[(off + 4u) / 4u] = free_off;
+	ic->smem[(off + 8u) / 4u] = sz;
+	ic->smem[(off + 12u) / 4u] = 0u;
+	dmb_osh();
+	ic->smem[off / 4u] = 1u;
+	ic->smem[0xc4u / 4u] = free_off + sz;
+	ic->smem[0xc8u / 4u] = avail - sz;
+	dmb_osh();
+	out->va = va;
+	out->size = sz;
+	out->in_msg_ram = false;
+	printf("ONCLITE WIFI: SMEM alloc(%u, %u) at off=%#x\n", item, sz, free_off);
+	return 0;
+}
+
 static inline uint32_t
 ch_rd_u32(const struct wcnss_smd_ch *ch, bool rx, uint32_t woff, uint32_t boff)
 {
@@ -393,8 +432,8 @@ void
 wcnss_smp2p_setup_out(struct wcnss_ipc *ic)
 {
 	struct smem_item_info out_it;
-	if (smem_lookup(ic, WCNSS_SMEM_SMP2P_OUT, &out_it) != 0 || out_it.size < 20u) {
-		printf("ONCLITE WIFI: SMP2P OUT item %u missing/small\n", WCNSS_SMEM_SMP2P_OUT);
+	if (smem_alloc_global(ic, WCNSS_SMEM_SMP2P_OUT, 344u, &out_it) != 0 || out_it.size < 20u) {
+		printf("ONCLITE WIFI: SMP2P OUT item %u alloc/lookup failed\n", WCNSS_SMEM_SMP2P_OUT);
 		return;
 	}
 	volatile uint32_t *hdr = out_it.va;
@@ -412,8 +451,8 @@ wcnss_smp2p_setup_out(struct wcnss_ipc *ic)
 		hdr[9] = 0u;
 	}
 	ic->smp2p_out = hdr;
-	printf("ONCLITE WIFI: SMP2P OUT %u ready (magic=%#x valid=%u)\n",
-	    WCNSS_SMEM_SMP2P_OUT, hdr[0], (hdr[3] >> 16) & 0xffffu);
+	printf("ONCLITE WIFI: SMP2P OUT %u ready (magic=%#x valid=%u size=%u)\n",
+	    WCNSS_SMEM_SMP2P_OUT, hdr[0], (hdr[3] >> 16) & 0xffffu, out_it.size);
 	ipc_kick(ic, WCNSS_APCS_IPC_SMP2P_BIT);
 }
 
@@ -448,6 +487,30 @@ wcnss_smp2p_read_in(struct wcnss_ipc *ic)
 		}
 	}
 	return 0;
+}
+
+void
+wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
+{
+	struct smem_item_info in_it, cr_it;
+	int r_in = smem_lookup(ic, WCNSS_SMEM_SMP2P_IN, &in_it);
+	if (r_in == 0 && in_it.size >= 20u) {
+		volatile uint32_t *h = in_it.va;
+		printf("ONCLITE WIFI: diag SMP2P IN(%u): sz=%u magic=%#x ver=%#x pids=%#x valid=%u flags=%#x\n",
+		    WCNSS_SMEM_SMP2P_IN, in_it.size, h[0], h[1], h[2], (h[3] >> 16) & 0xffffu, h[4]);
+	} else {
+		printf("ONCLITE WIFI: diag SMP2P IN(%u): rc=%d\n", WCNSS_SMEM_SMP2P_IN, r_in);
+	}
+	if (smem_lookup(ic, WCNSS_SMEM_CRASH_REASON, &cr_it) == 0 && cr_it.size > 0) {
+		char msg[96];
+		size_t n = cr_it.size < sizeof(msg) - 1 ? cr_it.size : sizeof(msg) - 1;
+		volatile const uint8_t *p = (volatile const uint8_t *)cr_it.va;
+		for (size_t i = 0; i < n; i++) {
+			msg[i] = (p[i] >= 0x20 && p[i] < 0x7f) ? (char)p[i] : ' ';
+		}
+		msg[n] = '\0';
+		printf("ONCLITE WIFI: diag crash(%u): %s\n", WCNSS_SMEM_CRASH_REASON, msg);
+	}
 }
 
 void
