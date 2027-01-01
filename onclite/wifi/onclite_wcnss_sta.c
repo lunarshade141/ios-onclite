@@ -18,7 +18,6 @@
 #include "onclite_wcnss_hw.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
-extern void MiniIONetworkStackStart(void);
 
 extern void (*onclite_wlan_ready_hook)(void);
 extern void (*onclite_wlan_rx_hook)(const uint8_t *frame, size_t length);
@@ -241,7 +240,6 @@ onclite_wifi_init(void)
 		return;
 	}
 	redwood_net_init();
-	MiniIONetworkStackStart();
 	onclite_wlan_ready_hook = sta_ready;
 	thread_t thread;
 	if (kernel_thread_start(wifi_boot_thread, NULL, &thread) == KERN_SUCCESS) {
