@@ -110,10 +110,194 @@ smem_lookup(struct wcnss_ipc *ic, uint32_t item, struct smem_item_info *out)
 	return 0;
 }
 
-/* Allocate a global SMEM v11 item (called before Pronto leaves reset). */
+/* SMEM v11 private partition structures (drivers/soc/qcom/smem.c) */
+#define SMEM_PTABLE_MAGIC_LE    0x434f5424u     /* "$TOC" */
+#define SMEM_PART_MAGIC_LE      0x54525024u     /* "$PRT" */
+#define SMEM_PRIVATE_CANARY     0xa5a5u
+
+struct smem_ptable_entry_raw {
+	uint32_t offset;
+	uint32_t size;
+	uint32_t flags;
+	uint16_t host0;
+	uint16_t host1;
+	uint32_t cacheline;
+	uint32_t reserved[7];
+};
+_Static_assert(sizeof(struct smem_ptable_entry_raw) == 48u, "ptable entry must be 48B");
+
+struct smem_part_hdr_raw {
+	uint32_t magic;
+	uint16_t host0;
+	uint16_t host1;
+	uint32_t size;
+	uint32_t offset_free_uncached;
+	uint32_t offset_free_cached;
+	uint32_t reserved[3];
+};
+_Static_assert(sizeof(struct smem_part_hdr_raw) == 32u, "part hdr must be 32B");
+
+struct smem_priv_entry_raw {
+	uint16_t canary;
+	uint16_t item;
+	uint32_t size;
+	uint16_t padding_data;
+	uint16_t padding_hdr;
+	uint32_t reserved;
+};
+_Static_assert(sizeof(struct smem_priv_entry_raw) == 16u, "priv entry must be 16B");
+
+static int
+smem_find_priv_part(struct wcnss_ipc *ic, uint16_t host, volatile uint8_t **out_base, uint32_t *out_sz)
+{
+	volatile uint32_t *pt = (volatile uint32_t *)((uintptr_t)ic->smem + WCNSS_SMEM_SIZE - 4096u);
+	if (pt[0] != SMEM_PTABLE_MAGIC_LE) {
+		return ENOENT;
+	}
+	uint32_t np = pt[2];
+	if (np > 32u) {
+		np = 32u;
+	}
+	volatile const struct smem_ptable_entry_raw *ent =
+	    (volatile const struct smem_ptable_entry_raw *)(pt + 8u);
+	for (uint32_t i = 0; i < np; i++) {
+		uint16_t h0 = ent[i].host0, h1 = ent[i].host1;
+		uint32_t off = ent[i].offset, sz = ent[i].size;
+		if (sz == 0u || off >= WCNSS_SMEM_SIZE || sz > WCNSS_SMEM_SIZE - off) {
+			continue;
+		}
+		if ((h0 == WCNSS_LOCAL_PID && h1 == host) || (h0 == host && h1 == WCNSS_LOCAL_PID)) {
+			volatile uint8_t *base = (volatile uint8_t *)ic->smem + off;
+			volatile struct smem_part_hdr_raw *ph = (volatile struct smem_part_hdr_raw *)base;
+			if (ph->magic != SMEM_PART_MAGIC_LE || sz < 32u) {
+				continue;
+			}
+			*out_base = base;
+			*out_sz = sz;
+			return 0;
+		}
+	}
+	return ENOENT;
+}
+
+static int
+smem_lookup_priv(struct wcnss_ipc *ic, uint16_t host, uint32_t item, struct smem_item_info *out)
+{
+	volatile uint8_t *base = NULL;
+	uint32_t psz = 0;
+	if (smem_find_priv_part(ic, host, &base, &psz) != 0) {
+		return ENOENT;
+	}
+	volatile struct smem_part_hdr_raw *ph = (volatile struct smem_part_hdr_raw *)base;
+	uint32_t free_unc = ph->offset_free_uncached;
+	if (free_unc < 32u || free_unc > psz) {
+		return EINVAL;
+	}
+	uint32_t cur = 32u;
+	while (cur + 16u <= free_unc) {
+		volatile struct smem_priv_entry_raw *e = (volatile struct smem_priv_entry_raw *)(base + cur);
+		if (e->canary != SMEM_PRIVATE_CANARY) {
+			return EINVAL;
+		}
+		uint32_t esz = e->size;
+		uint32_t phdr_pad = e->padding_hdr;
+		uint32_t pdata = e->padding_data;
+		uint32_t next = cur + 16u + phdr_pad + esz;
+		if (next <= cur || next > free_unc) {
+			return EINVAL;
+		}
+		if (e->item == (uint16_t)item) {
+			if (pdata >= esz) {
+				return EINVAL;
+			}
+			out->va = (volatile uint32_t *)(base + cur + 16u + phdr_pad);
+			out->size = esz - pdata;
+			out->in_msg_ram = false;
+			return 0;
+		}
+		cur = next;
+	}
+	return ENOENT;
+}
+
+static int
+smem_lookup_host(struct wcnss_ipc *ic, uint16_t host, uint32_t item, struct smem_item_info *out)
+{
+	if (smem_lookup_priv(ic, host, item, out) == 0) {
+		return 0;
+	}
+	return smem_lookup(ic, item, out);
+}
+
+static int
+smem_alloc_priv(struct wcnss_ipc *ic, uint16_t host, uint32_t item, uint32_t size,
+    struct smem_item_info *out)
+{
+	volatile uint8_t *base = NULL;
+	uint32_t psz = 0;
+	if (smem_find_priv_part(ic, host, &base, &psz) != 0) {
+		return ENOENT;
+	}
+	if (smem_lookup_priv(ic, host, item, out) == 0) {
+		return 0;
+	}
+	volatile struct smem_part_hdr_raw *ph = (volatile struct smem_part_hdr_raw *)base;
+	uint32_t cur = 32u;
+	uint32_t free_unc = ph->offset_free_uncached;
+	uint32_t free_cached = ph->offset_free_cached;
+	if (free_unc < 32u || free_unc > psz || free_cached > psz) {
+		return EINVAL;
+	}
+	while (cur + 16u <= free_unc) {
+		volatile struct smem_priv_entry_raw *e = (volatile struct smem_priv_entry_raw *)(base + cur);
+		if (e->canary != SMEM_PRIVATE_CANARY) {
+			return EINVAL;
+		}
+		uint32_t next = cur + 16u + e->padding_hdr + e->size;
+		if (next <= cur || next > free_unc) {
+			return EINVAL;
+		}
+		cur = next;
+	}
+	uint32_t aligned = (size + 7u) & ~7u;
+	uint32_t alloc_sz = 16u + aligned;
+	if (cur + alloc_sz > free_cached) {
+		printf("ONCLITE WIFI: SMEM priv alloc(%u,%u,%u) out of space (cur=%#x cached=%#x)\n",
+		    host, item, size, cur, free_cached);
+		return ENOMEM;
+	}
+	volatile uint32_t *payload = (volatile uint32_t *)(base + cur + 16u);
+	for (uint32_t i = 0; i < aligned / 4u; i++) {
+		payload[i] = 0u;
+	}
+	volatile struct smem_priv_entry_raw *e = (volatile struct smem_priv_entry_raw *)(base + cur);
+	e->canary = SMEM_PRIVATE_CANARY;
+	e->item = (uint16_t)item;
+	e->size = aligned;
+	e->padding_data = (uint16_t)(aligned - size);
+	e->padding_hdr = 0u;
+	e->reserved = 0u;
+	dmb_osh();
+	ph->offset_free_uncached = cur + alloc_sz;
+	dmb_osh();
+	out->va = payload;
+	out->size = size;
+	out->in_msg_ram = false;
+	printf("ONCLITE WIFI: SMEM priv alloc(h=%u, item=%u, %uB) at part_off=%#x\n",
+	    host, item, size, cur);
+	return 0;
+}
+
+/* Allocate in APPS<->host private partition if present, else global SMEM v11 heap. */
 static int
 smem_alloc_global(struct wcnss_ipc *ic, uint32_t item, uint32_t size, struct smem_item_info *out)
 {
+	if (item == WCNSS_SMEM_SMP2P_OUT) {
+		int prc = smem_alloc_priv(ic, WCNSS_REMOTE_PID, item, size, out);
+		if (prc == 0) {
+			return 0;
+		}
+	}
 	if (smem_lookup(ic, item, out) == 0) {
 		return 0;
 	}
@@ -312,7 +496,7 @@ smd_find_channel_raw(struct wcnss_ipc *ic, const char *name, struct wcnss_smd_ch
 	};
 	for (unsigned s = 0; s < 2u; s++) {
 		struct smem_item_info tbl;
-		if (smem_lookup(ic, sets[s].tbl, &tbl) != 0) {
+		if (smem_lookup_host(ic, WCNSS_REMOTE_PID, sets[s].tbl, &tbl) != 0) {
 			continue;
 		}
 		uint32_t count = tbl.size / 32u;
@@ -331,8 +515,8 @@ smd_find_channel_raw(struct wcnss_ipc *ic, const char *name, struct wcnss_smd_ch
 			}
 			uint32_t cid = *(volatile const uint32_t *)(e + 20);
 			struct smem_item_info ii, fi;
-			if (smem_lookup(ic, sets[s].info + cid, &ii) != 0 ||
-			    smem_lookup(ic, sets[s].fifo + cid, &fi) != 0) {
+			if (smem_lookup_host(ic, WCNSS_REMOTE_PID, sets[s].info + cid, &ii) != 0 ||
+			    smem_lookup_host(ic, WCNSS_REMOTE_PID, sets[s].fifo + cid, &fi) != 0) {
 				return ENOENT;
 			}
 			if (ii.size != 88u && ii.size != 40u) {
@@ -467,7 +651,7 @@ wcnss_smp2p_read_in(struct wcnss_ipc *ic)
 {
 	struct smem_item_info in_it;
 	if (ic->smp2p_in == NULL) {
-		if (smem_lookup(ic, WCNSS_SMEM_SMP2P_IN, &in_it) != 0 || in_it.size < 40u) {
+		if (smem_lookup_host(ic, WCNSS_REMOTE_PID, WCNSS_SMEM_SMP2P_IN, &in_it) != 0 || in_it.size < 40u) {
 			return 0;
 		}
 		ic->smp2p_in = in_it.va;
@@ -499,7 +683,7 @@ void
 wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
 {
 	struct smem_item_info in_it, cr_it;
-	int r_in = smem_lookup(ic, WCNSS_SMEM_SMP2P_IN, &in_it);
+	int r_in = smem_lookup_host(ic, WCNSS_REMOTE_PID, WCNSS_SMEM_SMP2P_IN, &in_it);
 	if (r_in == 0 && in_it.size >= 20u) {
 		volatile uint32_t *h = in_it.va;
 		printf("ONCLITE WIFI: diag SMP2P IN(%u): sz=%u magic=%#x ver=%#x pids=%#x valid=%u flags=%#x\n",
@@ -507,7 +691,7 @@ wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
 	} else {
 		printf("ONCLITE WIFI: diag SMP2P IN(%u): rc=%d\n", WCNSS_SMEM_SMP2P_IN, r_in);
 	}
-	if (smem_lookup(ic, WCNSS_SMEM_CRASH_REASON, &cr_it) == 0 && cr_it.size > 0) {
+	if (smem_lookup_host(ic, WCNSS_REMOTE_PID, WCNSS_SMEM_CRASH_REASON, &cr_it) == 0 && cr_it.size > 0) {
 		char msg[96];
 		size_t n = cr_it.size < sizeof(msg) - 1 ? cr_it.size : sizeof(msg) - 1;
 		volatile const uint8_t *p = (volatile const uint8_t *)cr_it.va;
@@ -526,25 +710,43 @@ wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
 		}
 	}
 	printf("\n");
-	/* Check SMEM private partition table ($TOC at SMEM_SIZE - 4096) */
+	/* Check SMEM private partition table ($TOC at SMEM_SIZE - 4096, 48B entries) */
 	volatile uint32_t *pt = (volatile uint32_t *)((uintptr_t)ic->smem + WCNSS_SMEM_SIZE - 4096u);
 	printf("ONCLITE WIFI: diag ptable magic=%#x ver=%#x n=%u\n", pt[0], pt[1], pt[2]);
-	if (pt[0] == 0x434f5424u) { /* "$TOC" */
+	if (pt[0] == SMEM_PTABLE_MAGIC_LE) {
 		uint32_t np = pt[2] < 16u ? pt[2] : 16u;
+		volatile const struct smem_ptable_entry_raw *pe =
+		    (volatile const struct smem_ptable_entry_raw *)(pt + 8u);
 		for (uint32_t i = 0; i < np; i++) {
-			volatile uint32_t *e = pt + 8u + i * 11u;
-			uint32_t h0 = e[3] & 0xffffu, h1 = (e[3] >> 16) & 0xffffu;
-			if (e[1] != 0u) {
+			if (pe[i].size != 0u) {
 				printf("ONCLITE WIFI: diag ppart[%u] off=%#x sz=%#x h0=%u h1=%u\n",
-				    i, e[0], e[1], h0, h1);
+				    i, pe[i].offset, pe[i].size, pe[i].host0, pe[i].host1);
 			}
 		}
+	}
+	/* Dump items inside APPS<->WCNSS private partition if present */
+	volatile uint8_t *pbase = NULL;
+	uint32_t psz = 0;
+	if (smem_find_priv_part(ic, WCNSS_REMOTE_PID, &pbase, &psz) == 0) {
+		volatile struct smem_part_hdr_raw *ph = (volatile struct smem_part_hdr_raw *)pbase;
+		printf("ONCLITE WIFI: diag WCNSS priv part sz=%#x unc=%#x cached=%#x:",
+		    psz, ph->offset_free_uncached, ph->offset_free_cached);
+		uint32_t cur = 32u;
+		while (cur + 16u <= ph->offset_free_uncached && ph->offset_free_uncached <= psz) {
+			volatile struct smem_priv_entry_raw *e = (volatile struct smem_priv_entry_raw *)(pbase + cur);
+			if (e->canary != SMEM_PRIVATE_CANARY) break;
+			printf(" %u(%uB)", e->item, e->size);
+			uint32_t next = cur + 16u + e->padding_hdr + e->size;
+			if (next <= cur) break;
+			cur = next;
+		}
+		printf("\n");
 	}
 	/* Dump SMD channel names in alloc tables 13 and 266 */
 	static const uint32_t tbls[2] = { WCNSS_SMEM_SMD_ALLOC_0, WCNSS_SMEM_SMD_ALLOC_1 };
 	for (unsigned s = 0; s < 2u; s++) {
 		struct smem_item_info tbl;
-		if (smem_lookup(ic, tbls[s], &tbl) != 0) {
+		if (smem_lookup_host(ic, WCNSS_REMOTE_PID, tbls[s], &tbl) != 0) {
 			printf("ONCLITE WIFI: diag SMD tbl %u: missing\n", tbls[s]);
 			continue;
 		}
