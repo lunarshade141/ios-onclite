@@ -479,6 +479,15 @@ rpm_send_req(struct wcnss_ipc *ic, struct wcnss_smd_ch *ch,
 			uint32_t w4 = (uint32_t)rsp[16] | ((uint32_t)rsp[17] << 8) |
 			    ((uint32_t)rsp[18] << 16) | ((uint32_t)rsp[19] << 24);
 			if (w4 == msg_id) {
+				if (rlen >= 28u) {
+					uint32_t k0 = (uint32_t)rsp[20] | ((uint32_t)rsp[21] << 8) |
+					    ((uint32_t)rsp[22] << 16) | ((uint32_t)rsp[23] << 24);
+					if (k0 == 0x00727265u) { /* "err\0" */
+						printf("ONCLITE WIFI: RPM err mid=%#x type=%#x id=%u rlen=%zu\n",
+						    msg_id, res_type, res_id, rlen);
+						return EIO;
+					}
+				}
 				return 0;
 			}
 		}
@@ -589,18 +598,18 @@ wcnss_rpm_power_wcnss(struct wcnss_ipc *ic, bool on)
 		}
 		delay(1000);
 	}
-	/* PM8953 WCN3680 rails from sdm632-fairphone-fp3.dts */
+	/* PM8953 WCN3680B rails + NPM load currents ("ma" key per qcom_smd-regulator.c) */
 	uint32_t en = on ? 1u : 0u;
-	uint32_t l5[6]  = { WCNSS_RPM_KEY_UV, 4, 1800000u, WCNSS_RPM_KEY_SWEN, 4, en };
-	uint32_t l7[6]  = { WCNSS_RPM_KEY_UV, 4, 1800000u, WCNSS_RPM_KEY_SWEN, 4, en };
-	uint32_t l9[6]  = { WCNSS_RPM_KEY_UV, 4, 3300000u, WCNSS_RPM_KEY_SWEN, 4, en };
-	uint32_t l19[6] = { WCNSS_RPM_KEY_UV, 4, 1300000u, WCNSS_RPM_KEY_SWEN, 4, en };
+	uint32_t l5[9]  = { WCNSS_RPM_KEY_SWEN, 4, en, WCNSS_RPM_KEY_UV, 4, 1800000u, 0x0000616du, 4, 10u };
+	uint32_t l7[9]  = { WCNSS_RPM_KEY_SWEN, 4, en, WCNSS_RPM_KEY_UV, 4, 1800000u, 0x0000616du, 4, 28u };
+	uint32_t l9[9]  = { WCNSS_RPM_KEY_SWEN, 4, en, WCNSS_RPM_KEY_UV, 4, 3300000u, 0x0000616du, 4, 515u };
+	uint32_t l19[9] = { WCNSS_RPM_KEY_SWEN, 4, en, WCNSS_RPM_KEY_UV, 4, 1300000u, 0x0000616du, 4, 100u };
 	uint32_t clk2[3] = { WCNSS_RPM_KEY_SWEN, 4, en };
 	uint32_t mid = 0x6001u;
-	int r5  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDPX_DIG, l5, 2);
-	int r7  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDXO, l7, 2);
-	int r9  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDPA, l9, 2);
-	int r19 = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDRFA, l19, 2);
+	int r5  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDPX_DIG, l5, 3);
+	int r7  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDXO, l7, 3);
+	int r9  = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDPA, l9, 3);
+	int r19 = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_LDOA_TYPE, WCNSS_RPM_LDO_VDDRFA, l19, 3);
 	int rc2 = rpm_send_req(ic, &ch, mid++, WCNSS_RPM_CLKA_TYPE, WCNSS_RPM_RF_CLK2, clk2, 1);
 	printf("ONCLITE WIFI: RPM rails %s: L5=%d L7=%d L9=%d L19=%d RF_CLK2=%d\n",
 	    on ? "ON" : "OFF", r5, r7, r9, r19, rc2);
@@ -713,14 +722,18 @@ wcnss_smp2p_dump_diag(struct wcnss_ipc *ic)
 	/* Check SMEM private partition table ($TOC at SMEM_SIZE - 4096, 48B entries) */
 	volatile uint32_t *pt = (volatile uint32_t *)((uintptr_t)ic->smem + WCNSS_SMEM_SIZE - 4096u);
 	printf("ONCLITE WIFI: diag ptable magic=%#x ver=%#x n=%u\n", pt[0], pt[1], pt[2]);
+	/* Dump all private partition headers (see if Pronto touched 1<->4 or 2<->4) */
 	if (pt[0] == SMEM_PTABLE_MAGIC_LE) {
 		uint32_t np = pt[2] < 16u ? pt[2] : 16u;
 		volatile const struct smem_ptable_entry_raw *pe =
 		    (volatile const struct smem_ptable_entry_raw *)(pt + 8u);
 		for (uint32_t i = 0; i < np; i++) {
-			if (pe[i].size != 0u) {
-				printf("ONCLITE WIFI: diag ppart[%u] off=%#x sz=%#x h0=%u h1=%u\n",
-				    i, pe[i].offset, pe[i].size, pe[i].host0, pe[i].host1);
+			if (pe[i].size != 0u && pe[i].offset < WCNSS_SMEM_SIZE && pe[i].size <= WCNSS_SMEM_SIZE - pe[i].offset) {
+				volatile struct smem_part_hdr_raw *ph =
+				    (volatile struct smem_part_hdr_raw *)((uintptr_t)ic->smem + pe[i].offset);
+				printf("ONCLITE WIFI: diag ppart[%u] off=%#x sz=%#x h0=%u h1=%u mag=%#x unc=%#x\n",
+				    i, pe[i].offset, pe[i].size, pe[i].host0, pe[i].host1,
+				    ph->magic, ph->offset_free_uncached);
 			}
 		}
 	}

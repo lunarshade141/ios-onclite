@@ -333,9 +333,32 @@ fallback_mac:
 }
 
 /* ---- Stage 2: Load wcnss.mdt + segments from modem (FAT) and boot via PIL PAS 6 ---- */
+/* Configure onclite TLMM GPIOs 76..80 to wcnss_default 5-wire RF/data bus (func 1, 6 mA, pull-up). */
+static void
+configure_wcnss_gpios(void)
+{
+	vm_offset_t tlmm = ml_io_map((vm_offset_t)0x0104c000ULL, 0x5000u);
+	if (tlmm == 0) {
+		printf("ONCLITE WIFI: TLMM gpio76-80 map failed\n");
+		return;
+	}
+	uint32_t old[5], cur[5];
+	for (int i = 0; i < 5; i++) {
+		volatile uint32_t *cfg = (volatile uint32_t *)(tlmm + (uint32_t)i * 0x1000u);
+		old[i] = *cfg;
+		/* func=1 (wcss_wlan*), drv=2 (6mA), pull=3 (pull-up), oe=0 */
+		*cfg = (old[i] & ~0x3ffu) | (1u << 2) | (2u << 6) | 3u;
+		cur[i] = *cfg;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	printf("ONCLITE WIFI: TLMM gpio76-80 mux %#x/%#x/%#x/%#x/%#x -> %#x/%#x/%#x/%#x/%#x\n",
+	    old[0], old[1], old[2], old[3], old[4], cur[0], cur[1], cur[2], cur[3], cur[4]);
+}
+
 static void
 configure_iris_xo(void)
 {
+	configure_wcnss_gpios();
 	uint32_t cfg_before = wcn_rd32(gw.pmu_va, WCNSS_PMU_CFG_OFF);
 	/* Indicate NV download capability (qcom_wcnss.c) */
 	uint32_t spare = wcn_rd32(gw.pmu_va, WCNSS_PMU_SPARE_OUT_OFF);
