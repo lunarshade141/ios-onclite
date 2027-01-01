@@ -35,8 +35,6 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern kern_return_t pmap_enter(pmap_t pmap, vm_map_address_t v, ppnum_t pn,
-    vm_prot_t prot, vm_prot_t fault_type, unsigned int flags, boolean_t wired);
 extern void read_random(void *buffer, unsigned int numBytes);
 extern kern_return_t thread_terminate(thread_t thread);
 
@@ -365,68 +363,68 @@ configure_iris_xo(void)
 	delay(20000);
 }
 
+#define FW_WIN_CHUNK   0x00100000U     /* 1 MiB (same size as working SMEM ml_io_map) */
+#define FW_WIN_SLOTS   (WCNSS_FW_SIZE / FW_WIN_CHUNK)
+
 struct fw_win {
-	vm_offset_t va;
-	uint64_t    mapped_pa;
-	bool        mapped;
+	vm_offset_t slot[FW_WIN_SLOTS];
 };
 
 static int
 fw_win_init(struct fw_win *w)
 {
-	w->va = 0;
-	w->mapped_pa = 0;
-	w->mapped = false;
-	if (kmem_alloc(kernel_map, &w->va, PAGE_SIZE,
-	    KMA_VAONLY | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		return ENOMEM;
-	}
+	bzero(w, sizeof(*w));
 	return 0;
+}
+
+static vm_offset_t
+fw_win_va(struct fw_win *w, uint32_t off)
+{
+	uint32_t idx = off / FW_WIN_CHUNK;
+	if (idx >= FW_WIN_SLOTS) {
+		return 0;
+	}
+	if (w->slot[idx] == 0) {
+		w->slot[idx] = ml_io_map((vm_offset_t)(WCNSS_FW_PA + (uint64_t)idx * FW_WIN_CHUNK),
+		    FW_WIN_CHUNK);
+	}
+	return w->slot[idx] ? (w->slot[idx] + (off % FW_WIN_CHUNK)) : 0;
 }
 
 static void
 fw_win_unmap(struct fw_win *w)
 {
-	if (w->mapped) {
-		pmap_remove(kernel_pmap, w->va, w->va + PAGE_SIZE);
-		w->mapped = false;
-	}
+	(void)w;
 }
 
-static void
-fw_win_map_page(struct fw_win *w, uint64_t pa)
+/* Device (nGnRE) memory safe zero: no DC ZVA, aligned 32-bit stores only. */
+static int
+fw_win_zero(struct fw_win *w, uint32_t len)
 {
-	uint64_t page_pa = pa & ~((uint64_t)PAGE_MASK);
-	if (w->mapped && w->mapped_pa == page_pa) {
-		return;
-	}
-	fw_win_unmap(w);
-	(void)pmap_enter(kernel_pmap, w->va, (ppnum_t)atop_64(page_pa),
-	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_NONE, VM_WIMG_WCOMB, TRUE);
-	w->mapped_pa = page_pa;
-	w->mapped = true;
-}
-
-static void
-fw_win_zero(struct fw_win *w, uint64_t pa, size_t len)
-{
-	size_t done = 0;
-	while (done < len) {
-		uint64_t cur = pa + done;
-		size_t poff = (size_t)(cur & PAGE_MASK);
-		size_t chunk = PAGE_SIZE - poff;
-		if (chunk > len - done) {
-			chunk = len - done;
+	for (uint32_t off = 0; off < len; ) {
+		uint32_t chunk = FW_WIN_CHUNK - (off % FW_WIN_CHUNK);
+		if (chunk > len - off) {
+			chunk = len - off;
 		}
-		fw_win_map_page(w, cur);
-		bzero((void *)(w->va + poff), chunk);
-		done += chunk;
+		vm_offset_t va = fw_win_va(w, off);
+		if (va == 0) {
+			return ENOMEM;
+		}
+		uint32_t i = 0;
+		for (; i + 4u <= chunk; i += 4u) {
+			*(volatile uint32_t *)(va + i) = 0;
+		}
+		for (; i < chunk; i++) {
+			*(volatile uint8_t *)(va + i) = 0;
+		}
+		off += chunk;
 	}
+	return 0;
 }
 
 struct fw_seg_writer {
 	struct fw_win *w;
-	uint64_t       base_pa;
+	uint32_t       base_off;
 };
 
 static int
@@ -434,16 +432,26 @@ fw_seg_write_cb(void *wctx, size_t off, const void *data, size_t len)
 {
 	struct fw_seg_writer *sw = (struct fw_seg_writer *)wctx;
 	const uint8_t *src = (const uint8_t *)data;
-	size_t done = 0;
+	uint32_t done = 0;
 	while (done < len) {
-		uint64_t cur = sw->base_pa + off + done;
-		size_t poff = (size_t)(cur & PAGE_MASK);
-		size_t chunk = PAGE_SIZE - poff;
-		if (chunk > len - done) {
-			chunk = len - done;
+		uint32_t cur = sw->base_off + (uint32_t)off + done;
+		uint32_t chunk = FW_WIN_CHUNK - (cur % FW_WIN_CHUNK);
+		if (chunk > (uint32_t)(len - done)) {
+			chunk = (uint32_t)(len - done);
 		}
-		fw_win_map_page(sw->w, cur);
-		memcpy((void *)(sw->w->va + poff), src + done, chunk);
+		vm_offset_t va = fw_win_va(sw->w, cur);
+		if (va == 0) {
+			return -1;
+		}
+		uint32_t i = 0;
+		if (((va | (uintptr_t)(src + done)) & 3u) == 0) {
+			for (; i + 4u <= chunk; i += 4u) {
+				*(volatile uint32_t *)(va + i) = *(const uint32_t *)(src + done + i);
+			}
+		}
+		for (; i < chunk; i++) {
+			*(volatile uint8_t *)(va + i) = src[done + i];
+		}
 		done += chunk;
 	}
 	return 0;
@@ -509,21 +517,22 @@ pil_boot_wcnss(void)
 		return EIO;
 	}
 
-	/* Stream firmware via a single 1-page VA window (avoids 7 MiB kernel_map alloc). */
+	/* Map WCNSS_FW_PA via 1 MiB ml_io_map (Device/nGnRE) chunks: no phystokv, no 7 MiB hole. */
 	struct fw_win fw;
-	if (fw_win_init(&fw) != 0) {
-		printf("ONCLITE WIFI: fw_win_init (1 page) failed\n");
+	(void)fw_win_init(&fw);
+	printf("ONCLITE WIFI: loading %d Pronto segs (span=%#x) via 1 MiB ml_io_map slots\n",
+	    nsegs, span);
+	if (fw_win_zero(&fw, span) != 0) {
+		printf("ONCLITE WIFI: fw_win_zero ml_io_map failed\n");
 		return ENOMEM;
 	}
-	printf("ONCLITE WIFI: loading %d Pronto segs (span=%#x) via 1-page window\n", nsegs, span);
-	fw_win_zero(&fw, WCNSS_FW_PA, span);
 	for (int i = 0; i < nsegs; i++) {
 		if (segs[i].is_bss) {
 			continue;
 		}
 		char path[32];
 		snprintf(path, sizeof(path), "image/wcnss.b%02u", segs[i].index);
-		struct fw_seg_writer sw = { .w = &fw, .base_pa = WCNSS_FW_PA + segs[i].dst_off };
+		struct fw_seg_writer sw = { .w = &fw, .base_off = segs[i].dst_off };
 		size_t got = 0;
 		if (wcnss_fat_read_file_cb(part_read_sec, &mctx, nblk, path,
 		    fw_seg_write_cb, &sw, segs[i].memsz, &got) != 0) {
@@ -533,7 +542,7 @@ pil_boot_wcnss(void)
 		}
 	}
 	fw_win_unmap(&fw);
-	flush_dcache64((addr64_t)WCNSS_FW_PA, WCNSS_FW_SIZE, TRUE);
+	/* ml_io_map is Device/nGnRE (uncached): barrier only, never flush_dcache64 on carveout PA. */
 	__asm__ volatile("dsb sy" ::: "memory");
 
 	wcnss_smp2p_setup_out(&gw.ipc);
