@@ -4628,7 +4628,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/bsd/dev/onclite_wcn36xx.c
-@@ -0,0 +1,2180 @@
+@@ -0,0 +1,2264 @@
 +/*
 + * Full WCN3680B (Pronto v3) Wi-Fi driver for Redmi 7 (onclite, SDM632).
 + *
@@ -4827,6 +4827,16 @@ index 0000000..1111111
 +	/* A-MSDU reassembly buffer */
 +	uint8_t             amsdu_buf[2048];
 +	uint32_t            amsdu_len;
++
++	/* Join TX/RX diagnostics */
++	volatile uint32_t   diag_rx_l;
++	volatile uint32_t   diag_rx_h;
++	volatile uint32_t   diag_nonbcn;
++	volatile uint32_t   diag_txh_irq;
++	volatile uint32_t   diag_txh_last_st;
++	uint8_t             txh_rate_override; /* 0=default, else value+1 */
++	bool                txh_use_bss_sta;
++	bool                txh_tx_comp;
 +
 +	uint8_t             rx_frame[DXE_PKT_SIZE];
 +} gw;
@@ -5366,13 +5376,25 @@ index 0000000..1111111
 +		return;
 +	}
 +	const struct hal_msg_hdr *h = (const struct hal_msg_hdr *)buf;
-+	if (h->msg_type == HAL_DELETE_STA_CONTEXT_IND && gw.state == S_UP) {
-+		printf("ONCLITE WIFI: AP dropped connection (DELETE_STA_CONTEXT_IND)\n");
-+		gw.state = S_IDLE;
-+		gw.j_ptk_set = false;
-+		if (onclite_wlan_link_hook != NULL) {
-+			onclite_wlan_link_hook(false);
++	if (h->msg_type == HAL_DELETE_STA_CONTEXT_IND) {
++		printf("ONCLITE WIFI: HAL DELETE_STA_CONTEXT_IND (len=%zu state=%d)\n", len, gw.state);
++		if (gw.state == S_UP) {
++			gw.state = S_IDLE;
++			gw.j_ptk_set = false;
++			if (onclite_wlan_link_hook != NULL) {
++				onclite_wlan_link_hook(false);
++			}
 +		}
++		return;
++	}
++	static unsigned ind_logs;
++	if (ind_logs < 24u || gw.state >= S_AUTH) {
++		ind_logs++;
++		printf("ONCLITE WIFI: HAL IND type=%u ver=%u len=%zu", h->msg_type, h->msg_version, len);
++		for (size_t i = 8; i < len && i < 20u; i++) {
++			printf(" %02x", buf[i]);
++		}
++		printf("\n");
 +	}
 +}
 +
@@ -6030,12 +6052,16 @@ index 0000000..1111111
 +		bd.dpu_ne = encrypt ? 0u : 1u;
 +		bd.queue_id = 0u;
 +	} else {
-+		bd.bd_rate = (gw.j_freq >= 4000u) ? DXE_BD_RATE_CTRL : DXE_BD_RATE_MGMT;
-+		bd.sta_index = gw.self_sta_idx;
-+		bd.dpu_desc_idx = gw.self_dpu_idx;
++		bd.bd_rate = gw.txh_rate_override ? (uint32_t)(gw.txh_rate_override - 1u) :
++		    ((gw.j_freq >= 4000u) ? DXE_BD_RATE_CTRL : DXE_BD_RATE_MGMT);
++		bd.sta_index = gw.txh_use_bss_sta ? gw.bss_sta_idx : gw.self_sta_idx;
++		bd.dpu_desc_idx = gw.txh_use_bss_sta ? gw.bss_dpu_idx : gw.self_dpu_idx;
 +		bd.dpu_ne = 1u;
 +		bd.queue_id = bcast ? DXE_TX_B_WQ_ID : DXE_TX_U_WQ_ID;
 +		bd.pdu.tid = 7u;
++		if (gw.txh_tx_comp) {
++			bd.tx_comp = 1u;
++		}
 +	}
 +	if (bcast) {
 +		bd.ub = 1u;
@@ -6047,7 +6073,8 @@ index 0000000..1111111
 +	static bool tx_h_said;
 +	if (!is_low && !tx_h_said) {
 +		tx_h_said = true;
-+		printf("ONCLITE WIFI: first TX_H (len=%u)\n", flen);
++		printf("ONCLITE WIFI: first TX_H (len=%u idx=%u pa=%#x)\n",
++		    flen, idx_bd, (uint32_t)(gw.dma_pa + bd_off));
 +		onclite_logdump_panic_flush();
 +	}
 +
@@ -6073,7 +6100,9 @@ index 0000000..1111111
 +	static bool tx_h_done_said;
 +	if (!is_low && !tx_h_done_said) {
 +		tx_h_done_said = true;
-+		printf("ONCLITE WIFI: first TX_H doorbell OK\n");
++		printf("ONCLITE WIFI: first TX_H doorbell OK (ch4=%#x en=%#x)\n",
++		    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
++		    wcn_rd32(gw.dxe_va, DXE_CH_EN));
 +		onclite_logdump_panic_flush();
 +	}
 +	lck_mtx_unlock(&wifi_tx_lock);
@@ -6366,6 +6395,13 @@ index 0000000..1111111
 +		record_bss(f, flen, freq, rssi);
 +		return;
 +	}
++	gw.diag_nonbcn++;
++	static unsigned nb_logs;
++	if (gw.state >= S_AUTH && nb_logs < 24u) {
++		nb_logs++;
++		printf("ONCLITE WIFI: RX mgmt sub=%u len=%u freq=%u a1=%02x:%02x a2=%02x:%02x a3=%02x:%02x (j=%02x:%02x st=%d)\n",
++		    sub, flen, freq, f[4], f[9], f[10], f[15], f[16], f[21], gw.j_bssid[0], gw.j_bssid[5], gw.state);
++	}
 +	if (memcmp(f + 16, gw.j_bssid, 6) != 0) return;
 +	if (sub == 11u && gw.state == S_AUTH && flen >= 30u) { /* Auth */
 +		uint16_t status = (uint16_t)(f[28] | (f[29] << 8));
@@ -6463,6 +6499,7 @@ index 0000000..1111111
 +			uint32_t flen = bd.pdu.mpdu_len;
 +			memcpy(gw.rx_frame, raw + bd.pdu.mpdu_header_off, flen);
 +			uint8_t type = (uint8_t)(gw.rx_frame[0] & 0x0cu);
++			if (r == &gw.rx_l) gw.diag_rx_l++; else gw.diag_rx_h++;
 +			if (type == 0x00u) {
 +				static const uint8_t ab_ch[25] = {
 +					36,40,44,48,52,56,60,64,100,104,108,112,116,120,
@@ -6503,6 +6540,12 @@ index 0000000..1111111
 +			wcn_wr32(gw.dxe_va, DXE_INT_ERR_CLR, DXE_INT_CH0_TX_L);
 +		}
 +		if (src & DXE_INT_CH4_TX_H) {
++			uint32_t st4 = wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF);
++			gw.diag_txh_last_st = st4;
++			gw.diag_txh_irq++;
++			if (gw.diag_txh_irq <= 10u) {
++				printf("ONCLITE WIFI: TX_H irq#%u st=%#x\n", gw.diag_txh_irq, st4);
++			}
 +			wcn_wr32(gw.dxe_va, DXE_INT_CLR, DXE_INT_CH4_TX_H);
 +			wcn_wr32(gw.dxe_va, DXE_INT_ED_CLR, DXE_INT_CH4_TX_H);
 +			wcn_wr32(gw.dxe_va, DXE_INT_DONE_CLR, DXE_INT_CH4_TX_H);
@@ -6733,9 +6776,9 @@ index 0000000..1111111
 +	gw.j_ptk_set = false;
 +	bool is_5g = gw.j_freq >= 4000u;
 +
-+	(void)hal_set_link_st(gw.j_bssid, HAL_LINK_PREASSOC);
++	int lrc = hal_set_link_st(gw.j_bssid, HAL_LINK_PREASSOC);
 +	int rc = hal_join(gw.j_bssid, gw.j_chan);
-+	printf("ONCLITE WIFI: hal_join ch=%u rc=%d\n", gw.j_chan, rc);
++	printf("ONCLITE WIFI: link_st=%d hal_join ch=%u rc=%d\n", lrc, gw.j_chan, rc);
 +	onclite_logdump_panic_flush();
 +	if (rc != 0) return rc;
 +	rc = hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
@@ -6745,14 +6788,55 @@ index 0000000..1111111
 +	if (rc != 0) return rc;
 +
 +	uint32_t before = gw.j_done_seq;
++	gw.diag_rx_l = gw.diag_rx_h = gw.diag_nonbcn = 0;
++	gw.txh_rate_override = 0;
++	gw.txh_use_bss_sta = false;
++	gw.txh_tx_comp = false;
 +	gw.state = S_AUTH;
 +	send_auth_req();
-+	printf("ONCLITE WIFI: auth req sent\n");
++	printf("ONCLITE WIFI: auth req sent (self=%u/%u bss=%u/%u/%u)\n",
++	    gw.self_sta_idx, gw.self_dpu_idx, gw.bss_idx, gw.bss_sta_idx, gw.bss_dpu_idx);
 +	onclite_logdump_panic_flush();
++	bool dumped_tx = false;
 +	for (int i = 0; i < 200 && gw.j_done_seq == before; i++) {
 +		delay_for_interval(50, NSEC_PER_MSEC);
++		if (!dumped_tx && i == 2) {
++			dumped_tx = true;
++			dma_flush(DMA_OFF_DESC_TXH, 64u);
++			printf("ONCLITE WIFI: TX_H@150ms ch4=%#x en=%#x done=%#x err=%#x raw=%#x next=%#x d0=%#x d1=%#x irq=%u/%#x rx=%u/%u nb=%u\n",
++			    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
++			    wcn_rd32(gw.dxe_va, DXE_CH_EN),
++			    wcn_rd32(gw.dxe_va, DXE_CH_DONE),
++			    wcn_rd32(gw.dxe_va, DXE_CH_ERR),
++			    wcn_rd32(gw.dxe_va, DXE_INT_SRC_RAW),
++			    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_NEXT_DESC_OFF),
++			    gw.tx_h.desc[0].ctrl, gw.tx_h.desc[1].ctrl,
++			    gw.diag_txh_irq, gw.diag_txh_last_st,
++			    gw.diag_rx_l, gw.diag_rx_h, gw.diag_nonbcn);
++			if (gw.tx_h.desc[0].ctrl & DXE_CTRL_VLD) {
++				/* DXE hasn't consumed desc[0]; pulse SMSM TX_ENABLE and re-kick doorbell */
++				wcnss_smsm_update_apps(&gw.ipc, WCNSS_SMSM_WLAN_TX_ENABLE, WCNSS_SMSM_WLAN_TX_ENABLE);
++				wcn_wr32(gw.dxe_va, gw.tx_h.reg_ctrl, gw.tx_h.def_ctrl);
++				printf("ONCLITE WIFI: TX_H desc0 still VLD; pulsed SMSM TX_ENABLE\n");
++			}
++			onclite_logdump_panic_flush();
++		}
++		if (gw.state == S_AUTH && (i == 15 || i == 35 || i == 55 || i == 75)) {
++			if (i == 15) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = false; gw.txh_rate_override = 0; }
++			if (i == 35) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = true;  gw.txh_rate_override = 0; }
++			if (i == 55) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = false; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }
++			if (i == 75) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = true; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }
++			send_auth_req();
++			printf("ONCLITE WIFI: auth retry i=%d bss_sta=%d rate=%u comp=%d\n",
++			    i, gw.txh_use_bss_sta, gw.txh_rate_override, gw.txh_tx_comp);
++		}
 +	}
++	gw.txh_rate_override = 0;
++	gw.txh_use_bss_sta = false;
++	gw.txh_tx_comp = false;
 +	if (gw.j_done_seq == before) {
++		printf("ONCLITE WIFI: auth timeout rx=%u/%u nb=%u irq=%u/%#x\n",
++		    gw.diag_rx_l, gw.diag_rx_h, gw.diag_nonbcn, gw.diag_txh_irq, gw.diag_txh_last_st);
 +		join_finish(ETIMEDOUT);
 +	}
 +	return gw.j_result;
