@@ -773,11 +773,17 @@ static int
 hal_check_status(void)
 {
 	if (gw.hal_rsp_len < sizeof(struct hal_msg_hdr) + 4u) {
+		printf("ONCLITE WIFI: HAL rsp too short (len=%zu)\n", gw.hal_rsp_len);
 		return EIO;
 	}
+	const struct hal_msg_hdr *h = (const struct hal_msg_hdr *)gw.hal_buf;
 	uint32_t st = 0;
 	memcpy(&st, gw.hal_buf + sizeof(struct hal_msg_hdr), 4);
-	return (st == 0u || st == 1u) ? 0 : EIO;
+	if (st != 0u && st != 1u) {
+		printf("ONCLITE WIFI: HAL rsp %u status=%u (len=%zu)\n", h->msg_type, st, gw.hal_rsp_len);
+		return EIO;
+	}
+	return 0;
 }
 
 static void
@@ -1027,33 +1033,59 @@ hal_config_bss(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
 {
 	lck_mtx_lock(&wifi_hal_lock);
 	uint32_t total = 8u + (uint32_t)sizeof(struct hal_config_bss_params_v1);
-	bzero(gw.hal_buf, total);
-	hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, HAL_MSG_VER1, total);
-	struct hal_config_bss_params_v1 *b = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
-	memcpy(b->bssid, bssid, 6);
-	memcpy(b->self_mac_addr, gw.mac, 6);
-	b->bss_type = 0u; /* INFRASTRUCTURE */
-	b->oper_mode = 1u; /* STA */
-	b->nw_type = is_5g ? 0u : 3u; /* 11A / 11N */
-	b->short_slot_time_supported = 1u;
-	b->beacon_interval = bintval ? bintval : 100u;
-	b->dtim_period = dtim ? dtim : 1u;
-	b->oper_channel = ch;
-	b->ssid.length = ssid_len;
-	memcpy(b->ssid.ssid, ssid, ssid_len);
-	b->action = update ? 1u : 0u;
-	b->rateset_num = 12u;
 	static const uint8_t rs[12] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108 };
-	memcpy(b->rateset_rate, rs, 12);
-	b->ht = 1u;
-	b->persona = 0u; /* STA */
-	b->max_tx_power = 20;
-	fill_sta_params_v1(&b->sta, bssid, update ? gw.j_aid : 0u, false,
-	    gw.j_rsn ? HAL_ED_CCMP : HAL_ED_NONE);
-	b->vht_capable = is_5g ? 1u : 0u;
+	static const struct {
+		uint16_t ver;
+		uint32_t nw_24g;
+		bool peer_sta;
+		uint8_t ht;
+		const char *tag;
+	} tries[] = {
+		{ HAL_MSG_VER1, 3u, false, 1u, "v1-11n-self" },
+		{ HAL_MSG_VER1, 2u, true,  1u, "v1-11g-peer" },
+		{ HAL_MSG_VER1, 2u, false, 0u, "v1-11g-noht" },
+		{ HAL_MSG_VER0, 3u, false, 1u, "v0-11n-self" },
+	};
+	int rc = EIO;
+	unsigned ntry = update ? 1u : (unsigned)(sizeof(tries) / sizeof(tries[0]));
+	for (unsigned t = 0; t < ntry; t++) {
+		bzero(gw.hal_buf, total);
+		hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, tries[t].ver, total);
+		struct hal_config_bss_params_v1 *b = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
+		memcpy(b->bssid, bssid, 6);
+		memcpy(b->self_mac_addr, gw.mac, 6);
+		b->bss_type = 0u; /* INFRASTRUCTURE */
+		b->oper_mode = 1u; /* STA */
+		b->nw_type = is_5g ? 0u : tries[t].nw_24g;
+		b->short_slot_time_supported = 1u;
+		b->beacon_interval = bintval ? bintval : 100u;
+		b->dtim_period = dtim ? dtim : 1u;
+		b->oper_channel = ch;
+		b->ssid.length = ssid_len;
+		memcpy(b->ssid.ssid, ssid, ssid_len);
+		b->action = update ? 1u : 0u;
+		b->rateset_num = 12u;
+		memcpy(b->rateset_rate, rs, 12);
+		b->ht = tries[t].ht;
+		b->persona = 0u; /* STA */
+		b->max_tx_power = 20;
+		fill_sta_params_v1(&b->sta, bssid, update ? gw.j_aid : 0u, tries[t].peer_sta,
+		    gw.j_rsn ? HAL_ED_CCMP : HAL_ED_NONE);
+		if (!tries[t].ht) {
+			b->sta.ht_capable = 0u;
+		}
+		b->vht_capable = is_5g ? 1u : 0u;
 
-	int rc = hal_send_wait(HAL_CONFIG_BSS_RSP, total);
-	if (rc == 0) rc = hal_check_status();
+		rc = hal_send_wait(HAL_CONFIG_BSS_RSP, total);
+		if (rc == 0) rc = hal_check_status();
+		if (rc == 0) {
+			if (t > 0u) {
+				printf("ONCLITE WIFI: CONFIG_BSS accepted variant %s\n", tries[t].tag);
+			}
+			break;
+		}
+		printf("ONCLITE WIFI: CONFIG_BSS variant %s failed rc=%d\n", tries[t].tag, rc);
+	}
 	if (rc == 0 && gw.hal_rsp_len >= 8u + 16u) {
 		gw.bss_idx = gw.hal_buf[12];
 		gw.bss_dpu_idx = gw.hal_buf[13];
