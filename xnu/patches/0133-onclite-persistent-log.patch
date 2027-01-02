@@ -17,7 +17,7 @@
  	extern void onclite_wifi_init(void);
  	onclite_wifi_init();
  	return 0;
-@@ -1241,6 +1244,190 @@
+@@ -1241,6 +1244,193 @@
  	return 0;
  }
  
@@ -120,7 +120,10 @@
 +		uint32_t valid = cur_size > off ? MIN(cur_size - off, chunk * EMMC_BLOCK) : 0u;
 +		bzero(bounce, (size_t)chunk * EMMC_BLOCK);
 +		if (valid > 0u) {
-+			memcpy(bounce, (const void *)(onc_plog_va->data + off), valid);
++			const volatile uint8_t *psrc = onc_plog_va->data + off;
++			for (uint32_t bi = 0; bi < valid; bi++) {
++				bounce[bi] = psrc[bi];
++			}
 +		}
 +		if (emmc_write_logdump_locked(slot_base + 1u + from_blk, chunk) != 0) {
 +			lck_mtx_unlock(&onclite_emmc_lock);
