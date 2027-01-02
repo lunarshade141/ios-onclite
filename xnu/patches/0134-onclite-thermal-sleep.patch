@@ -1,0 +1,202 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -393,4 +393,8 @@
+ 	{ 15552, 0x51, 920 }, { 18048, 0x5e, 990 },
+ };
++
++static vm_offset_t onclite_gold_clk_va;
++static uint32_t onclite_gold_safe_cfg;
++static bool onclite_gold_throttled;
+ 
+ /* VDD_APC in mV from S5 (SPMI SID 1 periph 0x20), or 0 if not decodable. */
+@@ -422,7 +426,9 @@
+ 	volatile uint32_t *cfg = (volatile uint32_t *)(clk + (GOLD_MUX_CFG & 0xfff));
+ 	volatile uint32_t *cmd = (volatile uint32_t *)(clk + (GOLD_MUX_CMD & 0xfff));
+ 	if (((*cfg >> 8) & 7) == 5) {
+ 		IOLog("ONCLITE: Gold mux already on its PLL (cfg 0x%x); left alone\n", *cfg);
+ 		return;
+ 	}
++	onclite_gold_clk_va = clk;
++	onclite_gold_safe_cfg = *cfg;
+ 	volatile uint32_t *mode = (volatile uint32_t *)pll;
+@@ -468,9 +474,114 @@
+ /* The boot-time PMIC report predates the USB live log's backlog: repeat it. */
+ static void
+ onclite_ldo_report_later(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	IOSleep(60 * 1000);
+ 	IOLog("ONCLITE: PMIC report again, 60 s after boot\n");
+ 	onclite_ldo_report();
+ 	(void)onclite_vdd_apc_mv();
+ }
++
++extern "C" void onclite_fb_thermal_off(void);
++
++#define ONCLITE_TSENS_TM_PA     0x004a9000UL
++#define ONCLITE_TSENS_SN_STAT   0x00a0u
++#define ONCLITE_TSENS_VALID     (1u << 21)
++#define ONCLITE_TSENS_COUNT     16u
++#define ONCLITE_THERM_THROTTLE  720     /* 72.0 C: drop Gold to 800 MHz */
++#define ONCLITE_THERM_BLANK     800     /* 80.0 C: blank panel & backlight */
++#define ONCLITE_THERM_SHUTDOWN  880     /* 88.0 C: flush log & reset to recovery */
++
++static void
++onclite_gold_throttle_safe(void)
++{
++	if (onclite_gold_throttled || onclite_gold_clk_va == 0) {
++		return;
++	}
++	volatile uint32_t *cfg = (volatile uint32_t *)(onclite_gold_clk_va + (GOLD_MUX_CFG & 0xfff));
++	volatile uint32_t *cmd = (volatile uint32_t *)(onclite_gold_clk_va + (GOLD_MUX_CMD & 0xfff));
++	*cfg = onclite_gold_safe_cfg;
++	__builtin_arm_dsb(DSB_SY);
++	*cmd |= 1;
++	for (int i = 0; i < 500 && (*cmd & 1); i++) {
++		IODelay(1);
++	}
++	onclite_gold_throttled = true;
++	IOLog("ONCLITE THERMAL: Gold cluster throttled back to 800 MHz (cfg 0x%x)\n", *cfg);
++}
++
++static int32_t
++onclite_tsens_max_dc(vm_offset_t tm, unsigned *out_valid, unsigned *out_hot)
++{
++	int32_t max_dc = -1000;
++	unsigned valid = 0, hot = 0;
++	for (unsigned n = 0; n < ONCLITE_TSENS_COUNT; n++) {
++		uint32_t st = *(volatile uint32_t *)(tm + ONCLITE_TSENS_SN_STAT + 4u * n);
++		if (!(st & ONCLITE_TSENS_VALID)) {
++			continue;
++		}
++		int32_t dc = (int32_t)(st & 0xfffu);
++		if (dc & 0x800) {
++			dc |= ~0xfff;
++		}
++		if (dc < -200 || dc > 1300) {
++			continue;
++		}
++		valid++;
++		if (dc > max_dc) {
++			max_dc = dc;
++			hot = n;
++		}
++	}
++	*out_valid = valid;
++	*out_hot = hot;
++	return max_dc;
++}
++
++static void
++onclite_thermal_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t en = 1;
++	(void)PE_parse_boot_argn("onclite_thermal", &en, sizeof(en));
++	if (en == 0) {
++		IOLog("ONCLITE THERMAL: disabled (onclite_thermal=0)\n");
++		return;
++	}
++	vm_offset_t tm = ml_io_map(ONCLITE_TSENS_TM_PA, 0x1000);
++	if (tm == 0) {
++		IOLog("ONCLITE THERMAL: TSENS TM map failed\n");
++		return;
++	}
++	bool blanked = false;
++	unsigned tick = 0;
++	for (;;) {
++		unsigned valid = 0, hot = 0;
++		int32_t max_dc = onclite_tsens_max_dc(tm, &valid, &hot);
++		if (valid > 0) {
++			if (tick == 0 || (tick % 30u) == 0) {
++				IOLog("ONCLITE THERMAL: max %d.%d C (s%u, %u valid%s)\n",
++				    max_dc / 10, (max_dc < 0 ? -max_dc : max_dc) % 10, hot, valid,
++				    onclite_gold_throttled ? ", throttled" : "");
++			}
++			if (max_dc >= ONCLITE_THERM_THROTTLE && !onclite_gold_throttled) {
++				IOLog("ONCLITE THERMAL: %d.%d C >= 72 C, throttling Gold\n", max_dc / 10, max_dc % 10);
++				onclite_gold_throttle_safe();
++			}
++			if (max_dc >= ONCLITE_THERM_BLANK && !blanked) {
++				blanked = true;
++				IOLog("ONCLITE THERMAL: %d.%d C >= 80 C, blanking display\n", max_dc / 10, max_dc % 10);
++				onclite_fb_thermal_off();
++				onclite_logdump_panic_flush();
++			}
++			if (max_dc >= ONCLITE_THERM_SHUTDOWN) {
++				kprintf("ONCLITE THERMAL: CRITICAL %d.%d C (s%u) -> recovery reset!\n",
++				    max_dc / 10, max_dc % 10, hot);
++				onclite_logdump_panic_flush();
++				onclite_halt_restart(kPERestartCPU);
++			}
++		} else if (tick == 0) {
++			IOLog("ONCLITE THERMAL: no valid TSENS v2 readings yet\n");
++		}
++		tick++;
++		IOSleep(2000);
++	}
++}
+@@ -526,7 +637,11 @@
+ 	onclite_gold_clock();
+ 	thread_t later;
+ 	if (kernel_thread_start(onclite_ldo_report_later, NULL, &later) == KERN_SUCCESS) {
+ 		thread_deallocate(later);
+ 	}
++	thread_t therm;
++	if (kernel_thread_start(onclite_thermal_thread, NULL, &therm) == KERN_SUCCESS) {
++		thread_deallocate(therm);
++	}
+ #endif
+ 	return true;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -805,7 +805,38 @@
++static AppleCLCD *gOncliteFB;
++
++extern "C" void
++onclite_fb_thermal_off(void)
++{
++	AppleCLCD *fb = gOncliteFB;
++	if (fb == NULL) {
++		return;
++	}
++	IOLockLock(fb->fLock);
++	fb->fPowerOff = true;
++	fb->fFadeStep = 0;
++	IOLockWakeup(fb->fLock, &fb->fDirty, false);
++	IOLockUnlock(fb->fLock);
++	fb->panelPower(false);
++}
++
+ void
+ AppleCLCD::vsyncThread(void *arg, __unused wait_result_t wr)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)arg;
++	gOncliteFB = fb;
+ 	for (;;) {
++		if (fb->fPowerOff) {
++			if (fb->fFadeStep == 0) {
++				fb->vsyncTick();
++			}
++			uint64_t sleepAbs = 0;
++			nanoseconds_to_absolutetime(250ULL * 1000000ULL, &sleepAbs);
++			if (assert_wait_deadline((event_t)&fb->fVsyncWaitToken,
++			    THREAD_UNINT, mach_absolute_time() + sleepAbs) == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++			fb->fVsyncNextAbs = mach_absolute_time() + fb->fVsyncPeriodAbs;
++			continue;
++		}
+ 		uint64_t now = mach_absolute_time();
+ 		uint64_t wake = fb->nextVsyncDeadline(now);
+@@ -1231,8 +1262,10 @@
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ #if defined(ONCLITE)
+ 				if (off) {
+ 					IOLockWakeup(fFB->fLock, &fFB->fDirty, false);
++				} else {
++					thread_wakeup((event_t)&fFB->fVsyncWaitToken);
+ 				}
+ #endif
