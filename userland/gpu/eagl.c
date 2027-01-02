@@ -254,9 +254,12 @@ struct eagl {
 	GLuint plain, lookup;           /* programs of ours for when that is none (plain_draw_begin()) */
 	GLint plain_matrix, plain_textured, lookup_matrix;
 	GLuint vibrant, masking;        /* two more: what a colour matrix does to what is behind, and to the layer */
+	GLuint behind;                  /* a copy of the picture being drawn into, for those that read it (fetch_behind()) */
+	GLsizei behind_w, behind_h;
+	bool behind_bound;              /* our copy is on the second unit; CoreAnimation's binding to be put back */
 	int blended;                    /* blending is off for such a draw, to be put back after it */
 	bool no_vibrant;                /* the first of the two could not be made */
-	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours;
+	GLint vibrant_matrix, vibrant_colours, masking_matrix, masking_colours, vibrant_behind;
 	GLbitfield unclear;             /* a glClear put off until the next draw (clear_now()), and what it was to be made with */
 	GLint unclear_box[4];
 	GLfloat unclear_colour[4];
@@ -265,7 +268,7 @@ struct eagl {
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
 	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours;
-	GLint group_flat_matrix, group_flat_colour;
+	GLint group_flat_matrix, group_flat_colour, group_over_behind, group_flat_behind;
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
 	GLint group_blend_func[4];
 	GLuint box;                     /* and one that makes a picture eight times smaller */
@@ -379,6 +382,8 @@ static int fetch_offered = 1;
 static const char *eagl_slot_name(unsigned offset);
 static void census_report(void);
 static void clear_now(struct eagl *e);
+static bool fetch_behind(struct eagl *e, GLint width, GLint height);
+static void fetch_behind_done(struct eagl *e);
 
 static void
 eagl_enter(struct eagl *e, unsigned offset)
@@ -1558,15 +1563,15 @@ static const char table_fragment[] =
 
 static const char vibrant_fragment[] =
     "#version 300 es\n"
-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
     "uniform lowp sampler2D texture0;\n"
+    "uniform lowp sampler2D behind_tex;\n"
     "uniform mediump vec4 colours[5];\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
-    "layout(location = 0) inout highp vec4 result;\n"
+    "out lowp vec4 result;\n"
     "void main() {\n"
     "  mediump vec4 layer = color * texture(texture0, texcoord / vec2(textureSize(texture0, 0)));\n"
-    "  mediump vec4 behind = result, s = behind;\n"
+    "  mediump vec4 behind = texture(behind_tex, gl_FragCoord.xy / vec2(textureSize(behind_tex, 0))), s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
@@ -2309,16 +2314,16 @@ static const char group_cover_fragment[] =
     "}\n";
 static const char group_over_fragment[] =
     "#version 300 es\n"
-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
     "uniform lowp sampler2D texture0;\n"
+    "uniform lowp sampler2D behind_tex;\n"
     "uniform highp vec4 texmat;\n"
     "uniform mediump vec4 colours[5];\n"
     "in lowp vec4 color;\n"
     "in highp vec2 texcoord;\n"
-    "layout(location = 0) inout highp vec4 result;\n"
+    "out lowp vec4 result;\n"
     "void main() {\n"
     "  mediump vec4 layer = color * texture(texture0, texcoord * texmat.xy + texmat.zw);\n"
-    "  mediump vec4 behind = result, s = behind;\n"
+    "  mediump vec4 behind = texture(behind_tex, gl_FragCoord.xy / vec2(textureSize(behind_tex, 0))), s = behind;\n"
     "  s.rgb = s.rgb / max(s.a, .005);\n"
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
@@ -2327,11 +2332,11 @@ static const char group_over_fragment[] =
     "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
-    "#extension GL_EXT_shader_framebuffer_fetch : require\n"
     "uniform mediump vec4 flat_colour;\n"
-    "layout(location = 0) inout highp vec4 result;\n"
+    "uniform lowp sampler2D behind_tex;\n"
+    "out lowp vec4 result;\n"
     "void main() {\n"
-    "  result = flat_colour * result.a;\n"
+    "  result = flat_colour * texture(behind_tex, gl_FragCoord.xy / vec2(textureSize(behind_tex, 0))).a;\n"
     "}\n";
 
 #ifndef GL_BLEND_SRC_ALPHA
@@ -2381,6 +2386,8 @@ group_programs(struct eagl *e)
 	e->group_over_matrix = glGetUniformLocation(e->group_over, "vertex_matrix");
 	e->group_over_texmat = glGetUniformLocation(e->group_over, "texmat");
 	e->group_over_colours = glGetUniformLocation(e->group_over, "colours");
+	e->group_over_behind = glGetUniformLocation(e->group_over, "behind_tex");
+	e->group_flat_behind = glGetUniformLocation(e->group_flat, "behind_tex");
 	e->group_flat_matrix = glGetUniformLocation(e->group_flat, "vertex_matrix");
 	e->group_flat_colour = glGetUniformLocation(e->group_flat, "flat_colour");
 	return !e->group_failed;
@@ -2432,8 +2439,14 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		glClear(GL_COLOR_BUFFER_BIT);
 		glClearColor(colour[0], colour[1], colour[2], colour[3]);
 	} else if (group_programs(e)) {
+		GLuint drawn = e->framebuffer;
+
+		e->framebuffer = e->reader;            /* (the copy is of the group, the framebuffer just bound) */
+		fetch_behind(e, width, height);
+		e->framebuffer = drawn;
 		glDisable(GL_BLEND);
 		glUseProgram(e->group_flat);
+		glUniform1i(e->group_flat_behind, 1);
 		glUniformMatrix4fv(e->group_flat_matrix, 1, 0, identity);
 		glUniform4fv(e->group_flat_colour, 1, flat);
 		for (GLuint i = 0; i < 3; i++) {
@@ -2444,6 +2457,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		glEnableVertexAttribArray(0);
 		glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, corners);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		fetch_behind_done(e);
 		glVertexAttribPointer(0, e->arrays[0].size, e->arrays[0].type, 0, e->arrays[0].stride, e->arrays[0].pointer);
 		for (GLuint i = 0; i < 3; i++) {
 			(enabled[i] ? glEnableVertexAttribArray : glDisableVertexAttribArray)(i);
@@ -2451,6 +2465,7 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		glUseProgram(e->program);
 		(blending ? glEnable : glDisable)(GL_BLEND);
 	}
+	fetch_behind_done(e);
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	glViewport(view[0], view[1], view[2], view[3]);
 	glScissor(box[0], box[1], box[2], box[3]);
@@ -2579,7 +2594,17 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		into->state = GROUP_VIBRANT;
 		group_covered++;
 	} else {
+		if (into != NULL) {
+			if (into->state == GROUP_VIBRANT) {
+				group_flatten(e, e->colour, into);
+			}
+			into->state = GROUP_NONE;
+		}
+		if (!fetch_behind(e, 0, 0)) {
+			return false;
+		}
 		glUseProgram(e->group_over);
+		glUniform1i(e->group_over_behind, 1);
 		glUniformMatrix4fv(e->group_over_matrix, 1, 0, matrix);
 		glUniform4fv(e->group_over_texmat, 1, texmat);
 		glUniform4fv(e->group_over_colours, 5, colours);
@@ -2589,12 +2614,6 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 		glGetIntegerv(GL_BLEND_SRC_ALPHA, &e->group_blend_func[2]);
 		glGetIntegerv(GL_BLEND_DST_ALPHA, &e->group_blend_func[3]);
 		glDisable(GL_BLEND);            /* (the program blends) */
-		if (into != NULL) {
-			if (into->state == GROUP_VIBRANT) {
-				group_flatten(e, e->colour, into);
-			}
-			into->state = GROUP_NONE;
-		}
 		group_laid++;
 	}
 	for (GLuint i = 0; i < 3; i++) {
@@ -2609,6 +2628,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 static void
 group_draw_end(struct eagl *e, const GLint enabled[4])
 {
+	fetch_behind_done(e);
 	for (GLuint i = 0; i < 3; i++) {
 		if (!enabled[i]) {
 			glDisableVertexAttribArray(i);
@@ -2618,6 +2638,75 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
 	glBlendFuncSeparate((GLenum)e->group_blend_func[0], (GLenum)e->group_blend_func[1], (GLenum)e->group_blend_func[2],
 	    (GLenum)e->group_blend_func[3]);
 	glUseProgram(e->program);
+}
+
+/*
+ * A draw of ours that reads what is behind it (the colour matrix over what is there) cannot
+ * with EXT_shader_framebuffer_fetch where the library has none for this GPU (Mesa's a5xx:
+ * Adreno 506), so the picture as it is -- a copy of it, made now by the library -- is read
+ * instead: the copy is on the second unit while the draw is made. CoreAnimation's texture
+ * there is put back after it (plain_draw_end(), group_draw_end()).
+ */
+static bool
+fetch_behind(struct eagl *e, GLint width, GLint height)
+{
+	GLint read = 0, draw = 0, bound = 0;
+	GLuint framebuffer = e->framebuffer;
+
+	if (e->colour == 0) {
+		return false;
+	}
+	if (e->behind == 0) {
+		glGenTextures(1, &e->behind);
+		glBindTexture(GL_TEXTURE_2D, e->behind);
+		glTexParameteri(GL_TEXTURE_2D, 0x2801, 0x2601);         /* min filter: linear */
+		glTexParameteri(GL_TEXTURE_2D, 0x2800, 0x2601);         /* mag filter: linear */
+		glTexParameteri(GL_TEXTURE_2D, 0x2802, 0x812f);         /* clamp to edge */
+		glTexParameteri(GL_TEXTURE_2D, 0x2803, 0x812f);
+		e->behind_w = e->behind_h = 0;
+	}
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	if (width <= 0 || height <= 0) {
+		glBindTexture(GL_TEXTURE_2D, e->colour);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+		if (width <= 0 || height <= 0) {
+			glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+			return false;
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, e->behind);
+	if (e->behind_w != width || e->behind_h != height) {
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		e->behind_w = (GLsizei)width;
+		e->behind_h = (GLsizei)height;
+	}
+	/* the copy is made from the framebuffer the colour is attached to, as it is now */
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glActiveTexture(GL_TEXTURE0 + 1);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	e->bound[1] = (GLuint)bound;
+	glBindTexture(GL_TEXTURE_2D, e->behind);
+	glActiveTexture(GL_TEXTURE0 + e->unit);
+	e->behind_bound = true;
+	return true;
+}
+
+static void
+fetch_behind_done(struct eagl *e)
+{
+	if (e->behind_bound) {
+		glActiveTexture(GL_TEXTURE0 + 1);
+		glBindTexture(GL_TEXTURE_2D, e->bound[1]);
+		glActiveTexture(GL_TEXTURE0 + e->unit);
+		e->behind_bound = false;
+	}
 }
 
 static bool
@@ -2686,6 +2775,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 			e->no_vibrant = !good;                  /* (a library without the extension: Mesa's software one) */
 			e->vibrant_matrix = glGetUniformLocation(e->vibrant, "vertex_matrix");
 			e->vibrant_colours = glGetUniformLocation(e->vibrant, "colours");
+			e->vibrant_behind = glGetUniformLocation(e->vibrant, "behind_tex");
 		} else if (!vibrant && e->masking == 0) {
 			e->masking = plain_program(masking_fragment, "a colour matrix over premultiplied pixels");
 			e->masking_matrix = glGetUniformLocation(e->masking, "vertex_matrix");
@@ -2697,9 +2787,16 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 		}
 		census_draw(e, function, vibrant ? CENSUS_VIBRANT : CENSUS_MASKING);
 		program = vibrant ? e->vibrant : e->masking;
+		if (vibrant && !fetch_behind(e, 0, 0)) {
+			census_draw(e, function, CENSUS_NOT_DRAWN);
+			return false;
+		}
 		glUseProgram(program);
 		glUniformMatrix4fv(vibrant ? e->vibrant_matrix : e->masking_matrix, 1, 0, e->matrix != NULL ? e->matrix : identity);
 		glUniform4fv(vibrant ? e->vibrant_colours : e->masking_colours, 5, function_values[function]);
+		if (vibrant) {
+			glUniform1i(e->vibrant_behind, 1);
+		}
 		if (vibrant && glIsEnabled(GL_BLEND)) {
 			e->blended = 1;                 /* the program has blended already */
 			glDisable(GL_BLEND);
@@ -2786,6 +2883,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 static void
 plain_draw_end(struct eagl *e, const GLint enabled[4])
 {
+	fetch_behind_done(e);
 	for (GLuint i = 0; i < 4; i++) {
 		if (!enabled[i]) {
 			glDisableVertexAttribArray(i);
