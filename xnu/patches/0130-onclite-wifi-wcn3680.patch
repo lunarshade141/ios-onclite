@@ -4628,7 +4628,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/bsd/dev/onclite_wcn36xx.c
-@@ -0,0 +1,2309 @@
+@@ -0,0 +1,2383 @@
 +/*
 + * Full WCN3680B (Pronto v3) Wi-Fi driver for Redmi 7 (onclite, SDM632).
 + *
@@ -4806,11 +4806,13 @@ index 0000000..1111111
 +	uint8_t             j_dtim;
 +	uint16_t            j_aid;
 +	bool                j_rsn;
++	uint8_t             j_pair_cipher;
 +	uint8_t             j_group_cipher;
-+	uint8_t             j_rsn_ie[22];
++	uint8_t             j_rsn_ie[64];
++	uint8_t             j_rsn_ie_len;
 +	uint8_t             j_pmk[32];
 +	uint8_t             j_anonce[32], j_snonce[32];
-+	uint8_t             j_ptk[48];
++	uint8_t             j_ptk[64];
 +	uint64_t            j_replay;
 +	uint8_t             j_msg1s;
 +	bool                j_ptk_set;
@@ -6036,7 +6038,14 @@ index 0000000..1111111
 +	uint32_t tx_reinit = 1u;
 +	(void)PE_parse_boot_argn("onclite_tx_reinit", &tx_reinit, sizeof(tx_reinit));
 +	if (!is_low && tx_reinit != 0u) {
-+		/* Stop CH4 and reuse slot 0 (desc[0..1], bd[0], pkt[0]) which already succeeded cleanly. */
++		/* Wait briefly for any in-flight TX_H DMA to finish before resetting CH4 to slot 0. */
++		for (int w = 0; w < 5; w++) {
++			dma_flush(desc_base_off, 64u);
++			if (!((r->desc[0].ctrl | r->desc[1].ctrl) & DXE_CTRL_VLD)) {
++				break;
++			}
++			delay_for_interval(1, NSEC_PER_MSEC);
++		}
 +		idx_bd = 0u;
 +		idx_pkt = 1u;
 +		next_head = 0u;
@@ -6124,6 +6133,9 @@ index 0000000..1111111
 +		    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
 +		    wcn_rd32(gw.dxe_va, DXE_CH_EN));
 +		onclite_logdump_panic_flush();
++	}
++	if (!is_low) {
++		wcnss_smsm_update_apps(&gw.ipc, WCNSS_SMSM_WLAN_TX_ENABLE, WCNSS_SMSM_WLAN_TX_ENABLE);
 +	}
 +	wcn_wr32(gw.dxe_va, r->reg_ctrl, r->def_ctrl);
 +	if (!is_low && txh_n <= 3u) {
@@ -6229,6 +6241,7 @@ index 0000000..1111111
 +	uint16_t info = (uint16_t)((k[1] << 8) | k[2]);
 +	uint16_t dlen = (uint16_t)((k[93] << 8) | k[94]);
 +	if (95u + (size_t)dlen > len - 4u) return;
++	printf("ONCLITE WIFI: RX EAPOL len=%zu info=%#x dlen=%u\n", len, info, dlen);
 +	uint64_t replay = 0;
 +	for (int i = 0; i < 8; i++) replay = (replay << 8) | k[5 + i];
 +
@@ -6252,9 +6265,10 @@ index 0000000..1111111
 +		memcpy(data + 6, amin ? gw.mac : gw.j_bssid, 6);
 +		memcpy(data + 12, nmin ? gw.j_anonce : gw.j_snonce, 32);
 +		memcpy(data + 44, nmin ? gw.j_snonce : gw.j_anonce, 32);
-+		wcnss_prf_sha1(gw.j_pmk, 32, "Pairwise key expansion", data, sizeof(data), gw.j_ptk, 48);
-+		send_eapol(0x010au, gw.j_snonce, gw.j_rsn_ie, sizeof(gw.j_rsn_ie));
-+		printf("ONCLITE WIFI: WPA2 M1 -> M2 sent\n");
++		uint8_t ptk_len = (gw.j_pair_cipher == 2u) ? 64u : 48u;
++		wcnss_prf_sha1(gw.j_pmk, 32, "Pairwise key expansion", data, sizeof(data), gw.j_ptk, ptk_len);
++		send_eapol(0x010au, gw.j_snonce, gw.j_rsn_ie, gw.j_rsn_ie_len);
++		printf("ONCLITE WIFI: WPA2 M1 -> M2 sent (rsn_len=%u)\n", gw.j_rsn_ie_len);
 +		return;
 +	}
 +	if (pairwise && ack && has_mic && install) {
@@ -6284,28 +6298,40 @@ index 0000000..1111111
 +		}
 +		send_eapol(0x030au, NULL, NULL, 0);
 +		delay_for_interval(5, NSEC_PER_MSEC);
-+		/* Mainline wcn36xx_set_key: reconfigure BSS & STA with CCMP before installing PTK */
++		/* Mainline wcn36xx_set_key: reconfigure BSS & STA with pairwise cipher before installing PTK */
 +		bool is_5g = gw.j_freq >= 4000u;
++		uint32_t pair_ed = (gw.j_pair_cipher == 2u) ? HAL_ED_TKIP : HAL_ED_CCMP;
++		uint32_t grp_ed = (gw.j_group_cipher == 2u) ? HAL_ED_TKIP : HAL_ED_CCMP;
 +		(void)hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
-+		    gw.j_bintval, gw.j_dtim, true, is_5g, HAL_ED_CCMP);
-+		(void)hal_config_sta(gw.j_bssid, gw.j_aid, HAL_ED_CCMP);
-+		int krc1 = hal_set_stakey(HAL_ED_CCMP, 0u, gw.j_ptk + 32, 16u);
++		    gw.j_bintval, gw.j_dtim, true, is_5g, pair_ed);
++		(void)hal_config_sta(gw.j_bssid, gw.j_aid, pair_ed);
++		uint8_t ptk_tk[32];
++		uint8_t ptk_klen = (pair_ed == HAL_ED_TKIP) ? 32u : 16u;
++		memcpy(ptk_tk, gw.j_ptk + 32, ptk_klen);
++		if (pair_ed == HAL_ED_TKIP) {
++			/* HW expects TK(16)+RX_MIC(8)+TX_MIC(8); IEEE 802.11 PRF gives TX_MIC then RX_MIC */
++			uint8_t tmp[8];
++			memcpy(tmp, ptk_tk + 16, 8);
++			memcpy(ptk_tk + 16, ptk_tk + 24, 8);
++			memcpy(ptk_tk + 24, tmp, 8);
++		}
++		int krc1 = hal_set_stakey(pair_ed, 0u, ptk_tk, ptk_klen);
++		bzero(ptk_tk, sizeof(ptk_tk));
 +		int krc2 = 0;
 +		if (gtk_len != 0u) {
-+			if (gw.j_group_cipher == 2u && gtk_len == 32u) {
++			if (grp_ed == HAL_ED_TKIP && gtk_len == 32u) {
 +				/* HW expects TK(16)+RX_MIC(8)+TX_MIC(8) */
 +				uint8_t tmp[8];
 +				memcpy(tmp, gtk + 16, 8);
 +				memcpy(gtk + 16, gtk + 24, 8);
 +				memcpy(gtk + 24, tmp, 8);
 +			}
-+			krc2 = hal_set_bsskey(gw.j_group_cipher == 2u ? HAL_ED_TKIP : HAL_ED_CCMP,
-+			    gtk_idx, gtk, gtk_len);
++			krc2 = hal_set_bsskey(grp_ed, gtk_idx, gtk, gtk_len);
 +		}
 +		bzero(gtk, sizeof(gtk));
 +		gw.j_ptk_set = true;
-+		printf("ONCLITE WIFI: *** WPA2-PSK keys installed (PTK rc=%d GTK=%s rc=%d) ***\n",
-+		    krc1, gtk_len ? "yes" : "no", krc2);
++		printf("ONCLITE WIFI: *** WPA2-PSK keys installed (pair=%u PTK rc=%d grp=%u GTK=%s rc=%d) ***\n",
++		    pair_ed, krc1, grp_ed, gtk_len ? "yes" : "no", krc2);
 +		join_finish(0);
 +	}
 +}
@@ -6359,9 +6385,9 @@ index 0000000..1111111
 +	static const uint8_t erates[6] = { 50, 4, 48, 72, 96, 108 };
 +	memcpy(p, rates, sizeof(rates)); p += sizeof(rates);
 +	memcpy(p, erates, sizeof(erates)); p += sizeof(erates);
-+	if (gw.j_rsn) {
-+		memcpy(p, gw.j_rsn_ie, sizeof(gw.j_rsn_ie));
-+		p += sizeof(gw.j_rsn_ie);
++	if (gw.j_rsn && gw.j_rsn_ie_len >= 22u && gw.j_rsn_ie_len <= sizeof(gw.j_rsn_ie)) {
++		memcpy(p, gw.j_rsn_ie, gw.j_rsn_ie_len);
++		p += gw.j_rsn_ie_len;
 +	}
 +	(void)dxe_tx_raw(false, f, (uint32_t)(p - f), 24u, false);
 +}
@@ -6486,17 +6512,17 @@ index 0000000..1111111
 +}
 +
 +static void
-+rx_data(const uint8_t *f, uint32_t flen, uint8_t hdr_len)
++rx_data(const uint8_t *f, uint32_t flen, uint32_t data_off)
 +{
-+	if (flen < (uint32_t)hdr_len + 8u) return;
-+	const uint8_t *llc = f + hdr_len;
++	if (flen < data_off + 8u) return;
++	const uint8_t *llc = f + data_off;
 +	if (llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03) return;
 +	uint8_t eth[DXE_PKT_SIZE];
 +	/* From-DS: addr1=DA, addr2=BSSID, addr3=SA */
 +	memcpy(eth, f + 4, 6);
 +	memcpy(eth + 6, f + 16, 6);
 +	memcpy(eth + 12, llc + 6, 2);
-+	uint32_t pay = flen - hdr_len - 8u;
++	uint32_t pay = flen - data_off - 8u;
 +	if (14u + pay > sizeof(eth)) return;
 +	memcpy(eth + 14, llc + 8, pay);
 +	if (eth[12] == 0x88u && eth[13] == 0x8eu) {
@@ -6548,7 +6574,11 @@ index 0000000..1111111
 +				int16_t rssi = (int16_t)-(100 - (int)((bd.phy_stat0 >> 24) & 0xffu));
 +				rx_mgmt(gw.rx_frame, flen, freq, rssi);
 +			} else if (type == 0x08u) {
-+				rx_data(gw.rx_frame, flen, (uint8_t)bd.pdu.mpdu_header_len);
++				uint32_t doff = (bd.pdu.mpdu_data_off >= bd.pdu.mpdu_header_off &&
++				    (uint32_t)(bd.pdu.mpdu_data_off - bd.pdu.mpdu_header_off) + 8u <= flen) ?
++				    (uint32_t)(bd.pdu.mpdu_data_off - bd.pdu.mpdu_header_off) :
++				    (uint32_t)bd.pdu.mpdu_header_len;
++				rx_data(gw.rx_frame, flen, doff);
 +			}
 +		}
 +
@@ -6797,14 +6827,58 @@ index 0000000..1111111
 +
 +	const uint8_t *rsn = find_ie(gw.j_ie, gw.j_ie_len, 48u);
 +	gw.j_rsn = (rsn != NULL && pmk != NULL);
-+	gw.j_group_cipher = (rsn != NULL && rsn[1] >= 8u) ? rsn[7] : 4u;
++	gw.j_pair_cipher = 4u; /* CCMP */
++	gw.j_group_cipher = 4u;
++	uint8_t akm_type = 2u; /* PSK */
++	uint8_t rsn_caps0 = 0u;
++	if (rsn != NULL && rsn[1] >= 8u) {
++		const uint8_t *r = rsn + 2;
++		uint16_t rlen = rsn[1];
++		uint16_t pos = 2u; /* version */
++		if (pos + 4u <= rlen) {
++			gw.j_group_cipher = r[pos + 3];
++			pos += 4u;
++		}
++		if (pos + 2u <= rlen) {
++			uint16_t pcnt = (uint16_t)(r[pos] | (r[pos + 1] << 8));
++			pos += 2u;
++			bool has_ccmp = false, has_tkip = false;
++			for (uint16_t i = 0; i < pcnt && pos + 4u <= rlen; i++, pos += 4u) {
++				if (r[pos] == 0x00 && r[pos + 1] == 0x0f && r[pos + 2] == 0xac) {
++					if (r[pos + 3] == 4u) has_ccmp = true;
++					if (r[pos + 3] == 2u) has_tkip = true;
++				}
++			}
++			gw.j_pair_cipher = has_ccmp ? 4u : (has_tkip ? 2u : 4u);
++		}
++		if (pos + 2u <= rlen) {
++			uint16_t acnt = (uint16_t)(r[pos] | (r[pos + 1] << 8));
++			pos += 2u;
++			bool has_psk = false, has_psk256 = false;
++			for (uint16_t i = 0; i < acnt && pos + 4u <= rlen; i++, pos += 4u) {
++				if (r[pos] == 0x00 && r[pos + 1] == 0x0f && r[pos + 2] == 0xac) {
++					if (r[pos + 3] == 2u) has_psk = true;
++					if (r[pos + 3] == 6u) has_psk256 = true;
++				}
++			}
++			if (!has_psk && has_psk256) akm_type = 6u;
++		}
++		if (pos + 2u <= rlen) {
++			/* Preserve MFPC (bit 7) if AP advertises it; never force MFPR (bit 6). */
++			rsn_caps0 = (uint8_t)(r[pos] & 0x80u);
++		}
++	}
 +	static const uint8_t rsn_hdr[4] = { 48u, 20u, 1u, 0u };
 +	memcpy(gw.j_rsn_ie, rsn_hdr, 4);
 +	uint8_t *q = gw.j_rsn_ie + 4;
 +	*q++ = 0x00; *q++ = 0x0f; *q++ = 0xac; *q++ = gw.j_group_cipher;
-+	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0f; *q++ = 0xac; *q++ = 4; /* CCMP */
-+	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0f; *q++ = 0xac; *q++ = 2; /* PSK */
-+	*q++ = 0; *q++ = 0;
++	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0f; *q++ = 0xac; *q++ = gw.j_pair_cipher;
++	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0f; *q++ = 0xac; *q++ = akm_type;
++	*q++ = rsn_caps0; *q++ = 0;
++	gw.j_rsn_ie_len = (uint8_t)(q - gw.j_rsn_ie);
++	printf("ONCLITE WIFI: join AP ch=%u freq=%u rsn=%d pair=%u grp=%u akm=%u mfpc=%d ielen=%u\n",
++	    gw.j_chan, gw.j_freq, gw.j_rsn, gw.j_pair_cipher, gw.j_group_cipher, akm_type,
++	    (rsn_caps0 & 0x80u) ? 1 : 0, gw.j_ie_len);
 +	if (pmk != NULL) {
 +		memcpy(gw.j_pmk, pmk, 32);
 +	} else {
