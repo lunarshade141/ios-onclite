@@ -1439,11 +1439,11 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	word_swap32(&bd, sizeof(bd) / 4u);
 	bd.tx_bd_sign = 0xbdbdbdbdu;
 
-	static bool tx_h_said;
-	if (!is_low && !tx_h_said) {
-		tx_h_said = true;
-		printf("ONCLITE WIFI: first TX_H (len=%u idx=%u pa=%#x)\n",
-		    flen, idx_bd, (uint32_t)(gw.dma_pa + bd_off));
+	static unsigned tx_h_cnt;
+	unsigned txh_n = is_low ? 0u : ++tx_h_cnt;
+	if (!is_low && txh_n <= 3u) {
+		printf("ONCLITE WIFI: TX_H#%u start (len=%u idx=%u pa=%#x comp=%d)\n",
+		    txh_n, flen, idx_bd, (uint32_t)(gw.dma_pa + bd_off), gw.txh_tx_comp);
 		onclite_logdump_panic_flush();
 	}
 
@@ -1465,12 +1465,17 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	dma_flush(desc_base_off + idx_bd * 32u, 32u);
 	r->head = next_head;
 
-	wcn_wr32(gw.dxe_va, r->reg_ctrl, r->def_ctrl);
-	static bool tx_h_done_said;
-	if (!is_low && !tx_h_done_said) {
-		tx_h_done_said = true;
-		printf("ONCLITE WIFI: first TX_H doorbell OK (ch4=%#x en=%#x)\n",
+	if (!is_low && txh_n <= 3u) {
+		printf("ONCLITE WIFI: TX_H#%u pre-db (next=%#x ch4=%#x en=%#x)\n",
+		    txh_n, wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_NEXT_DESC_OFF),
 		    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
+		    wcn_rd32(gw.dxe_va, DXE_CH_EN));
+		onclite_logdump_panic_flush();
+	}
+	wcn_wr32(gw.dxe_va, r->reg_ctrl, r->def_ctrl);
+	if (!is_low && txh_n <= 3u) {
+		printf("ONCLITE WIFI: TX_H#%u post-db (ch4=%#x en=%#x)\n",
+		    txh_n, wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
 		    wcn_rd32(gw.dxe_va, DXE_CH_EN));
 		onclite_logdump_panic_flush();
 	}
@@ -2191,10 +2196,10 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 			onclite_logdump_panic_flush();
 		}
 		if (gw.state == S_AUTH && (i == 15 || i == 35 || i == 55 || i == 75)) {
-			if (i == 15) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = false; gw.txh_rate_override = 0; }
-			if (i == 35) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = true;  gw.txh_rate_override = 0; }
-			if (i == 55) { gw.txh_tx_comp = true; gw.txh_use_bss_sta = false; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }
-			if (i == 75) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = true; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }
+			if (i == 15) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = false; gw.txh_rate_override = 0; }
+			if (i == 35) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = true;  gw.txh_rate_override = 0; }
+			if (i == 55) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = false; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }
+			if (i == 75) { gw.txh_tx_comp = true;  gw.txh_use_bss_sta = false; gw.txh_rate_override = 0; }
 			send_auth_req();
 			printf("ONCLITE WIFI: auth retry i=%d bss_sta=%d rate=%u comp=%d\n",
 			    i, gw.txh_use_bss_sta, gw.txh_rate_override, gw.txh_tx_comp);
