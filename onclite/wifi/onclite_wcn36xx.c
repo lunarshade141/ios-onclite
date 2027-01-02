@@ -1288,6 +1288,12 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	word_swap32(&bd, sizeof(bd) / 4u);
 	bd.tx_bd_sign = 0xbdbdbdbdu;
 
+	static bool tx_h_said;
+	if (!is_low && !tx_h_said) {
+		tx_h_said = true;
+		printf("ONCLITE WIFI: first TX_H (len=%u)\n", flen);
+	}
+
 	memcpy((void *)(gw.dma_va + bd_off), &bd, sizeof(bd));
 	memcpy((void *)(gw.dma_va + pkt_off), frame, flen);
 	dma_flush(bd_off, sizeof(bd));
@@ -1824,7 +1830,9 @@ onclite_wlan_scan(const struct redwood_sta_scan *what)
 	uint32_t dwell = (what != NULL && what->dwell_ms) ? what->dwell_ms : 60u;
 
 	gw.scanning = true;
+	printf("ONCLITE WIFI: scan start (%u ch, passive=%d, dwell=%u)\n", nch, passive, dwell);
 	int rc = hal_scan_cmd(HAL_INIT_SCAN_REQ, HAL_INIT_SCAN_RSP, 0, HAL_SYS_MODE_SCAN);
+	printf("ONCLITE WIFI: scan INIT rc=%d\n", rc);
 	if (rc == 0) {
 		for (unsigned i = 0; i < nch; i++) {
 			if (hal_scan_cmd(HAL_START_SCAN_REQ, HAL_START_SCAN_RSP, chs[i], 0) != 0) {
@@ -1835,6 +1843,9 @@ onclite_wlan_scan(const struct redwood_sta_scan *what)
 			}
 			delay_for_interval(dwell, NSEC_PER_MSEC);
 			(void)hal_scan_cmd(HAL_END_SCAN_REQ, HAL_END_SCAN_RSP, chs[i], 0);
+			if (i == 0u) {
+				printf("ONCLITE WIFI: scan ch %u done (nbss=%u)\n", chs[i], gw.nbss);
+			}
 		}
 		(void)hal_scan_cmd(HAL_FINISH_SCAN_REQ, HAL_FINISH_SCAN_RSP, oper, HAL_SYS_MODE_NORMAL);
 	}

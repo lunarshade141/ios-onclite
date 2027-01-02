@@ -17,7 +17,7 @@
  	extern void onclite_wifi_init(void);
  	onclite_wifi_init();
  	return 0;
-@@ -1241,6 +1244,193 @@
+@@ -1241,6 +1244,219 @@
  	return 0;
  }
  
@@ -57,6 +57,8 @@
 +static volatile struct onc_plog_hdr *onc_plog_va;
 +static uint32_t onc_ld_seq;
 +static uint32_t onc_ld_slot;
++static uint32_t onc_ld_flushed_blks;
++static uint32_t onc_ld_last_size;
 +static bool onc_ld_started;
 +
 +static int
@@ -84,7 +86,7 @@
 +}
 +
 +static void
-+onclite_logdump_flush(uint32_t *flushed_blks, uint32_t *last_size)
++onclite_logdump_flush_locked(void)
 +{
 +	if (onc_plog_va == NULL || onc_plog_va->sig != ONC_PLOG_SIG) {
 +		return;
@@ -98,7 +100,7 @@
 +	if (cur_size > cap) {
 +		cur_size = cap;
 +	}
-+	if (cur_size == *last_size) {
++	if (cur_size == onc_ld_last_size) {
 +		return;
 +	}
 +	uint32_t need_blks = (cur_size + EMMC_BLOCK - 1u) / EMMC_BLOCK;
@@ -107,12 +109,11 @@
 +	}
 +	uint64_t slot_base = (uint64_t)onc_ld_slot * ONC_LOGDUMP_SLOT_BLKS;
 +	/* On wraparound or shrinkage, rewrite from block 0; otherwise only new tail blocks. */
-+	uint32_t from_blk = (cur_size < *last_size || cur_size == cap) ? 0u : *flushed_blks;
++	uint32_t from_blk = (cur_size < onc_ld_last_size || cur_size == cap) ? 0u : onc_ld_flushed_blks;
 +	if (from_blk > 0u) {
 +		from_blk -= 1u;         /* rewrite last partial 512 B block */
 +	}
 +
-+	lck_mtx_lock(&onclite_emmc_lock);
 +	uint8_t *bounce = (uint8_t *)(se.dma + DMA_BOUNCE);
 +	while (from_blk < need_blks) {
 +		uint32_t chunk = MIN(need_blks - from_blk, (uint32_t)(BOUNCE_SIZE / EMMC_BLOCK));
@@ -126,7 +127,6 @@
 +			}
 +		}
 +		if (emmc_write_logdump_locked(slot_base + 1u + from_blk, chunk) != 0) {
-+			lck_mtx_unlock(&onclite_emmc_lock);
 +			return;
 +		}
 +		from_blk += chunk;
@@ -139,20 +139,44 @@
 +	hdr.start = cur_start;
 +	memcpy(bounce, &hdr, sizeof(hdr));
 +	if (emmc_write_logdump_locked(slot_base, 1u) == 0) {
-+		*flushed_blks = need_blks;
-+		*last_size = cur_size;
++		onc_ld_flushed_blks = need_blks;
++		onc_ld_last_size = cur_size;
 +	}
++}
++
++static void
++onclite_logdump_flush(void)
++{
++	if (onc_plog_va == NULL || onc_plog_va->sig != ONC_PLOG_SIG) {
++		return;
++	}
++	lck_mtx_lock(&onclite_emmc_lock);
++	onclite_logdump_flush_locked();
++	lck_mtx_unlock(&onclite_emmc_lock);
++}
++
++void onclite_logdump_panic_flush(void);
++
++void
++onclite_logdump_panic_flush(void)
++{
++	if (!onc_ld_started || !se.ready || onc_ld_lba == 0 || onc_plog_va == NULL) {
++		return;
++	}
++	if (!lck_mtx_try_lock(&onclite_emmc_lock)) {
++		return;
++	}
++	onclite_logdump_flush_locked();
 +	lck_mtx_unlock(&onclite_emmc_lock);
 +}
 +
 +static void
 +onclite_logdump_thread(__unused void *arg, __unused wait_result_t wr)
 +{
-+	uint32_t flushed_blks = 0u, last_size = 0u;
-+	/* Save early boot right away, then incrementally flush every 500 ms. */
++	/* Save early boot right away, then incrementally flush every 100 ms. */
 +	for (;;) {
-+		onclite_logdump_flush(&flushed_blks, &last_size);
-+		delay_for_interval(500, NSEC_PER_MSEC);
++		onclite_logdump_flush();
++		delay_for_interval(100, NSEC_PER_MSEC);
 +	}
 +}
 +
@@ -198,6 +222,8 @@
 +	}
 +	onc_ld_seq = best_seq + 1u;
 +	onc_ld_slot = onc_ld_seq & 1u;
++	onc_ld_flushed_blks = 0u;
++	onc_ld_last_size = 0u;
 +	onc_ld_started = true;
 +	printf("ONCLITE LOGDUMP: saving boot seq=%u to slot %u (lba 0x%llx; prev seq=%u size=%u)\n",
 +	    onc_ld_seq, onc_ld_slot, onc_ld_lba + (uint64_t)onc_ld_slot * ONC_LOGDUMP_SLOT_BLKS,
@@ -211,3 +237,33 @@
  int onclite_emmc_rootdev(dev_t *dev);
  
  int
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -230,10 +230,17 @@
+ }
+ 
++extern "C" void onclite_logdump_panic_flush(void);
++extern "C" void redwood_apple80211_summary(void);
++
+ static int
+ onclite_halt_restart(unsigned int type)
+ {
+-	if (type == kPEPanicSync || type == kPEPanicDiagnosticsDone || type == kPEPanicBegin ||
+-	    type == kPEPanicEnd || onclite_pshold == NULL) {
++	if (type == kPEPanicSync || type == kPEPanicDiagnosticsDone) {
++		redwood_apple80211_summary();
++		onclite_logdump_panic_flush();
++		return 0;
++	}
++	if (type == kPEPanicBegin || type == kPEPanicEnd || onclite_pshold == NULL) {
+ 		return 0;
+ 	}
+ 	uint8_t spare = 0, ctl = 0, check = 0;
+@@ -253,5 +260,7 @@
+ 	kprintf("ONCLITE: restart (type %u) via PS_HOLD, LK mode %u: reset ctl 0x%x, SOFT_RB_SPARE 0x%x -> 0x%x "
+ 	    "(spmi %d)\n", type, onclite_reset_mode, ctl, spare, check, rc);
++	redwood_apple80211_summary();
++	onclite_logdump_panic_flush();
+ 	__builtin_arm_dsb(DSB_SY);
+ 	*onclite_pshold = 0;
+ 	__builtin_arm_dsb(DSB_SY);

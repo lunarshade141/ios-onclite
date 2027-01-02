@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..e2674ee
 --- /dev/null
 +++ b/bsd/dev/redwood_apple80211.c
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,763 @@
 +/*
 + * Darwin-on-redwood: Apple80211, answered in the kernel.
 + *
@@ -485,6 +485,7 @@ index 0000000..e2674ee
 +	int error;
 +
 +	if (request->req_len != sizeof(*asked)) {
++		snprintf(said, said_size, " (bad scan req len %u != %zu)", request->req_len, sizeof(*asked));
 +		return EINVAL;
 +	}
 +	if (!redwood_sta_present()) {
@@ -689,14 +690,17 @@ index 0000000..e2674ee
 +static struct {
 +	int32_t type;
 +	bool set;
-+	unsigned times, answered;
++	unsigned times, answered, logged;
 +	int last_error;
 +} kinds[96];
 +static unsigned kind_count;
 +
-+static void
++static bool
 +note(const struct apple80211req *request, bool is_set, int error)
 +{
++	bool important = (request->req_type == 10 || request->req_type == 20 || request->req_type == 22 ||
++	    request->req_type == 29 || (is_set && request->req_type == 19));
++	bool show = important;
 +	unsigned i;
 +
 +	lck_mtx_lock(&apple80211_lock);
@@ -709,8 +713,13 @@ index 0000000..e2674ee
 +		kinds[i].times++;
 +		kinds[i].answered += error == 0;
 +		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
++		if (kinds[i].logged < 8u || important) {
++			kinds[i].logged++;
++			show = true;
++		}
 +	}
 +	lck_mtx_unlock(&apple80211_lock);
++	return show;
 +}
 +
 +void
@@ -735,10 +744,10 @@ index 0000000..e2674ee
 +errno_t
 +redwood_apple80211_ioctl(u_long command, void *data)
 +{
-+	static unsigned said;
 +	struct apple80211req *request = data;
 +	char who[32] = "?", what[200] = "";
 +	bool is_set = command == SIOCSA80211;
++	bool show;
 +	int error;
 +
 +	if (command != SIOCSA80211 && command != SIOCGA80211) {
@@ -746,10 +755,9 @@ index 0000000..e2674ee
 +	}
 +	proc_selfname(who, sizeof(who));
 +	error = is_set ? set(request, what, sizeof(what)) : get(request);
-+	note(request, is_set, error);
-+	/* (a request that is repeated for ever is said a few hundred times) */
-+	if (said < 800) {
-+		said++;
++	show = note(request, is_set, error);
++	/* Log first 8 calls per (set, type) plus critical state/scan/join requests. */
++	if (show) {
 +		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 +		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
 +		    EOPNOTSUPP ? "REFUSED\n" : "");
@@ -4605,7 +4613,7 @@ diff --git a/bsd/dev/onclite_wcn36xx.c b/bsd/dev/onclite_wcn36xx.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcn36xx.c
-@@ -0,0 +1,1998 @@
+@@ -0,0 +1,2009 @@
 +/*
 + * Full WCN3680B (Pronto v3) Wi-Fi driver for Redmi 7 (onclite, SDM632).
 + *
@@ -5896,6 +5904,12 @@ new file mode 100644
 +	word_swap32(&bd, sizeof(bd) / 4u);
 +	bd.tx_bd_sign = 0xbdbdbdbdu;
 +
++	static bool tx_h_said;
++	if (!is_low && !tx_h_said) {
++		tx_h_said = true;
++		printf("ONCLITE WIFI: first TX_H (len=%u)\n", flen);
++	}
++
 +	memcpy((void *)(gw.dma_va + bd_off), &bd, sizeof(bd));
 +	memcpy((void *)(gw.dma_va + pkt_off), frame, flen);
 +	dma_flush(bd_off, sizeof(bd));
@@ -6432,7 +6446,9 @@ new file mode 100644
 +	uint32_t dwell = (what != NULL && what->dwell_ms) ? what->dwell_ms : 60u;
 +
 +	gw.scanning = true;
++	printf("ONCLITE WIFI: scan start (%u ch, passive=%d, dwell=%u)\n", nch, passive, dwell);
 +	int rc = hal_scan_cmd(HAL_INIT_SCAN_REQ, HAL_INIT_SCAN_RSP, 0, HAL_SYS_MODE_SCAN);
++	printf("ONCLITE WIFI: scan INIT rc=%d\n", rc);
 +	if (rc == 0) {
 +		for (unsigned i = 0; i < nch; i++) {
 +			if (hal_scan_cmd(HAL_START_SCAN_REQ, HAL_START_SCAN_RSP, chs[i], 0) != 0) {
@@ -6443,6 +6459,9 @@ new file mode 100644
 +			}
 +			delay_for_interval(dwell, NSEC_PER_MSEC);
 +			(void)hal_scan_cmd(HAL_END_SCAN_REQ, HAL_END_SCAN_RSP, chs[i], 0);
++			if (i == 0u) {
++				printf("ONCLITE WIFI: scan ch %u done (nbss=%u)\n", chs[i], gw.nbss);
++			}
 +		}
 +		(void)hal_scan_cmd(HAL_FINISH_SCAN_REQ, HAL_FINISH_SCAN_RSP, oper, HAL_SYS_MODE_NORMAL);
 +	}
