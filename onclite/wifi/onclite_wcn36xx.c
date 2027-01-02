@@ -1008,7 +1008,7 @@ fill_sta_params_v1(struct hal_config_sta_params_v1 *s, const uint8_t bssid[6],
 	s->sta_index = peer ? HAL_STA_INVALID_IDX : gw.self_sta_idx;
 	s->bssid_index = gw.bss_idx;
 	s->ldpc_bf_bits = 1u; /* ht_ldpc_enabled */
-	s->supported_rates.op_rate_mode = 7u; /* STA_11ac */
+	s->supported_rates.op_rate_mode = gw.is_24g_only ? 5u : 7u; /* 11n vs 11ac */
 	s->supported_rates.dsss_rates[0] = 2u;
 	s->supported_rates.dsss_rates[1] = 4u;
 	s->supported_rates.dsss_rates[2] = 11u;
@@ -1016,9 +1016,9 @@ fill_sta_params_v1(struct hal_config_sta_params_v1 *s, const uint8_t bssid[6],
 	static const uint16_t ofdm[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
 	memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
 	s->supported_rates.supported_mcs_set[0] = 0xffu;
-	s->supported_rates.vht_rx_mcs_map = 2u;
-	s->supported_rates.vht_tx_mcs_map = 2u;
-	s->vht_capable = 1u;
+	s->supported_rates.vht_rx_mcs_map = gw.is_24g_only ? 0u : 2u;
+	s->supported_rates.vht_tx_mcs_map = gw.is_24g_only ? 0u : 2u;
+	s->vht_capable = gw.is_24g_only ? 0u : 1u;
 }
 
 static int
@@ -1843,70 +1843,34 @@ onclite_wlan_scan(const struct redwood_sta_scan *what)
 		printf("ONCLITE WIFI: scan skipped (onclite_wifi_noscan=1)\n");
 		return ENXIO;
 	}
-	uint32_t passive_arg = 0u;
+	uint32_t passive_arg = 1u;
 	(void)PE_parse_boot_argn("onclite_wifi_passive", &passive_arg, sizeof(passive_arg));
-	if (passive_arg != 0u) {
-		passive = true;
-	}
+	passive = (passive_arg != 0u);
 	uint32_t maxch = 0u;
 	if (PE_parse_boot_argn("onclite_wifi_maxch", &maxch, sizeof(maxch)) && maxch > 0u && maxch < nch) {
 		nch = maxch;
 	}
-	static bool first_scan_done;
-	bool trace = !first_scan_done;
 
 	gw.scanning = true;
-	printf("ONCLITE WIFI: scan start (%u ch, passive=%d, dwell=%u)\n", nch, passive, dwell);
-	if (trace) onclite_logdump_panic_flush();
 	int rc = hal_scan_cmd(HAL_INIT_SCAN_REQ, HAL_INIT_SCAN_RSP, 0, HAL_SYS_MODE_SCAN);
-	printf("ONCLITE WIFI: scan INIT rc=%d\n", rc);
-	if (trace) onclite_logdump_panic_flush();
 	if (rc == 0) {
 		for (unsigned i = 0; i < nch; i++) {
-			if (trace && i < 3u) {
-				printf("ONCLITE WIFI: scan ch %u start\n", chs[i]);
-				onclite_logdump_panic_flush();
-			}
-			int src = hal_scan_cmd(HAL_START_SCAN_REQ, HAL_START_SCAN_RSP, chs[i], 0);
-			if (src != 0) {
-				if (trace && i < 3u) {
-					printf("ONCLITE WIFI: scan ch %u START rc=%d\n", chs[i], src);
-					onclite_logdump_panic_flush();
-				}
+			if (hal_scan_cmd(HAL_START_SCAN_REQ, HAL_START_SCAN_RSP, chs[i], 0) != 0) {
 				continue;
 			}
 			if (!passive) {
-				if (trace && i < 3u) {
-					printf("ONCLITE WIFI: scan ch %u probe\n", chs[i]);
-					onclite_logdump_panic_flush();
-				}
 				send_probe_req(what ? what->ssid : NULL, what ? what->ssid_length : 0);
-				if (trace && i < 3u) {
-					printf("ONCLITE WIFI: scan ch %u probe done\n", chs[i]);
-					onclite_logdump_panic_flush();
-				}
 			}
 			delay_for_interval(dwell, NSEC_PER_MSEC);
 			(void)hal_scan_cmd(HAL_END_SCAN_REQ, HAL_END_SCAN_RSP, chs[i], 0);
-			if (trace && i < 3u) {
-				printf("ONCLITE WIFI: scan ch %u done (nbss=%u)\n", chs[i], gw.nbss);
-				onclite_logdump_panic_flush();
-			}
-		}
-		if (trace) {
-			printf("ONCLITE WIFI: scan FINISH start (oper=%u)\n", oper);
-			onclite_logdump_panic_flush();
 		}
 		int frc = hal_scan_cmd(HAL_FINISH_SCAN_REQ, HAL_FINISH_SCAN_RSP, oper, HAL_SYS_MODE_NORMAL);
-		if (trace) {
-			printf("ONCLITE WIFI: scan FINISH rc=%d\n", frc);
-			onclite_logdump_panic_flush();
+		if (frc != 0) {
+			printf("ONCLITE WIFI: scan FINISH rc=%d (oper=%u)\n", frc, oper);
 		}
 	}
 	gw.scanning = false;
-	first_scan_done = true;
-	printf("ONCLITE WIFI: scan complete (%u ch, %u APs cached)\n", nch, gw.nbss);
-	if (trace) onclite_logdump_panic_flush();
+	printf("ONCLITE WIFI: scan complete (%u ch, passive=%d, %u APs cached)\n", nch, passive, gw.nbss);
 	return rc;
 }
 
@@ -1996,14 +1960,20 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 
 	(void)hal_set_link_st(gw.j_bssid, HAL_LINK_PREASSOC);
 	int rc = hal_join(gw.j_bssid, gw.j_chan);
+	printf("ONCLITE WIFI: hal_join ch=%u rc=%d\n", gw.j_chan, rc);
+	onclite_logdump_panic_flush();
 	if (rc != 0) return rc;
 	rc = hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
 	    gw.j_bintval, gw.j_dtim, false, is_5g);
+	printf("ONCLITE WIFI: hal_config_bss rc=%d (rsn=%d)\n", rc, gw.j_rsn);
+	onclite_logdump_panic_flush();
 	if (rc != 0) return rc;
 
 	uint32_t before = gw.j_done_seq;
 	gw.state = S_AUTH;
 	send_auth_req();
+	printf("ONCLITE WIFI: auth req sent\n");
+	onclite_logdump_panic_flush();
 	for (int i = 0; i < 200 && gw.j_done_seq == before; i++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
@@ -2037,13 +2007,14 @@ int
 onclite_wlan_leave(void)
 {
 	if (!gw.api_ready) return ENXIO;
+	bool was_up = (gw.state == S_UP);
 	if (gw.state >= S_AUTH) {
 		hal_delete_bss();
 		hal_set_link_st(gw.j_bssid, HAL_LINK_IDLE);
 	}
 	gw.state = S_IDLE;
 	gw.j_ptk_set = false;
-	if (onclite_wlan_link_hook != NULL) {
+	if (was_up && onclite_wlan_link_hook != NULL) {
 		onclite_wlan_link_hook(false);
 	}
 	return 0;
