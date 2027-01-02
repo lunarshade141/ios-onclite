@@ -1400,6 +1400,24 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	uint32_t pkt_slot = idx_bd / 2u;
 
 	uint32_t desc_base_off = is_low ? DMA_OFF_DESC_TXL : DMA_OFF_DESC_TXH;
+	uint32_t tx_wq = DXE_WQ_TX_PRONTO_V3;
+	(void)PE_parse_boot_argn("onclite_tx_wq", &tx_wq, sizeof(tx_wq));
+	uint32_t tx_reinit = 1u;
+	(void)PE_parse_boot_argn("onclite_tx_reinit", &tx_reinit, sizeof(tx_reinit));
+	if (!is_low && tx_reinit != 0u) {
+		/* Stop CH4 and reuse slot 0 (desc[0..1], bd[0], pkt[0]) which already succeeded cleanly. */
+		idx_bd = 0u;
+		idx_pkt = 1u;
+		next_head = 0u;
+		pkt_slot = 0u;
+		wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF, 0u);
+		wcn_wr32(gw.dxe_va, DXE_INT_CLR, DXE_INT_CH4_TX_H);
+		wcn_wr32(gw.dxe_va, DXE_INT_ED_CLR, DXE_INT_CH4_TX_H);
+		wcn_wr32(gw.dxe_va, DXE_INT_DONE_CLR, DXE_INT_CH4_TX_H);
+		wcn_wr32(gw.dxe_va, DXE_INT_ERR_CLR, DXE_INT_CH4_TX_H);
+		wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_NEXT_DESC_OFF, r->desc_pa);
+		wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_DEST_ADDR_OFF, tx_wq);
+	}
 	dma_flush(desc_base_off + idx_bd * 32u, 64u);
 	if ((r->desc[idx_bd].ctrl & DXE_CTRL_VLD) || (r->desc[idx_pkt].ctrl & DXE_CTRL_VLD)) {
 		lck_mtx_unlock(&wifi_tx_lock);
@@ -1456,8 +1474,6 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	dma_flush(bd_off, sizeof(bd));
 	dma_flush(pkt_off, flen);
 
-	uint32_t tx_wq = DXE_WQ_TX_PRONTO_V3;
-	(void)PE_parse_boot_argn("onclite_tx_wq", &tx_wq, sizeof(tx_wq));
 	r->desc[idx_bd].src_addr_l = (uint32_t)(gw.dma_pa + bd_off);
 	r->desc[idx_bd].dst_addr_l = tx_wq;
 	r->desc[idx_bd].fr_len = (uint32_t)sizeof(bd);
@@ -1731,6 +1747,16 @@ record_bss(const uint8_t *f, uint32_t flen, uint16_t freq, int16_t rssi)
 	uint16_t bintval = (uint16_t)(f[32] | (f[33] << 8));
 	uint16_t cap = (uint16_t)(f[34] | (f[35] << 8));
 	const uint8_t *bssid = f + 16;
+	/* Always trust the beacon's DS Parameter Set (IE 3) or HT Operation (IE 61) for true 2.4 GHz channel. */
+	const uint8_t *ds = find_ie(ies, ie_len, 3u);
+	if (ds != NULL && ds[1] == 1u && ds[2] >= 1u && ds[2] <= 14u) {
+		freq = chan_to_freq(ds[2], false);
+	} else {
+		const uint8_t *ht = find_ie(ies, ie_len, 61u);
+		if (ht != NULL && ht[1] >= 1u && ht[2] >= 1u && ht[2] <= 14u) {
+			freq = chan_to_freq(ht[2], false);
+		}
+	}
 
 	lck_mtx_lock(&wifi_bss_lock);
 	int slot = -1;
@@ -2168,7 +2194,7 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 	if (rc != 0) return rc;
 
 	uint32_t before = gw.j_done_seq;
-	uint32_t tx_max = 1u;
+	uint32_t tx_max = 3u;
 	(void)PE_parse_boot_argn("onclite_tx_max", &tx_max, sizeof(tx_max));
 	uint32_t tx_comp_arg = 1u;
 	(void)PE_parse_boot_argn("onclite_tx_comp", &tx_comp_arg, sizeof(tx_comp_arg));
