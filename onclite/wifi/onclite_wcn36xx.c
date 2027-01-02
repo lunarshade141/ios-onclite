@@ -1095,11 +1095,41 @@ hal_config_bss(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
 	}
 	if (rc != 0 && !update) {
 		/* Dump full response bytes (up to 29 B) for exact firmware status diagnosis. */
-		printf("ONCLITE WIFI: CONFIG_BSS rsp hex:");
+		printf("ONCLITE WIFI: CONFIG_BSS(total=%u) rsp hex:", total);
 		for (size_t i = 0; i < gw.hal_rsp_len && i < 32u; i++) {
 			printf(" %02x", gw.hal_buf[i]);
 		}
 		printf("\n");
+		/* Also try genuine v0 struct layout (no 8B VHT rates in sta, no 2B vht tail). */
+		uint32_t v0_sta_len = (uint32_t)offsetof(struct hal_config_sta_params_v1, supported_rates) + 58u;
+		uint32_t v0_total = 8u + (uint32_t)offsetof(struct hal_config_bss_params_v1, sta) + v0_sta_len;
+		bzero(gw.hal_buf, v0_total);
+		hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, HAL_MSG_VER0, v0_total);
+		struct hal_config_bss_params_v1 *b0 = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
+		memcpy(b0->bssid, bssid, 6);
+		memcpy(b0->self_mac_addr, gw.mac, 6);
+		b0->bss_type = 0u;
+		b0->oper_mode = 1u;
+		b0->nw_type = is_5g ? 0u : 2u;
+		b0->short_slot_time_supported = 1u;
+		b0->beacon_interval = bintval ? bintval : 100u;
+		b0->dtim_period = dtim ? dtim : 1u;
+		b0->oper_channel = ch;
+		b0->ssid.length = ssid_len;
+		memcpy(b0->ssid.ssid, ssid, ssid_len);
+		b0->rateset_num = 12u;
+		memcpy(b0->rateset_rate, rs, 12);
+		b0->persona = 0u;
+		b0->max_tx_power = 20;
+		fill_sta_params_v1(&b0->sta, bssid, 0u, false, HAL_ED_NONE);
+		b0->sta.ht_capable = 0u;
+		rc = hal_send_wait(HAL_CONFIG_BSS_RSP, v0_total);
+		if (rc == 0) rc = hal_check_status();
+		if (rc == 0) {
+			printf("ONCLITE WIFI: CONFIG_BSS accepted genuine v0 (total=%u)\n", v0_total);
+		} else {
+			printf("ONCLITE WIFI: CONFIG_BSS genuine v0 (total=%u) failed rc=%d\n", v0_total, rc);
+		}
 	}
 	if (rc == 0 && gw.hal_rsp_len >= 8u + 16u) {
 		gw.bss_idx = gw.hal_buf[12];
