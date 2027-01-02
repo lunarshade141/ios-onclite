@@ -239,7 +239,22 @@ def build(seed=None, qemu=False, highmem=False, onclite=False, native=False, res
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(828 if (onclite and res828) else (750 if (onclite and res750) else (720 if (onclite and native) else 1125)))),
             ('canvas-height', u32(1792 if (onclite and res828) else (1624 if (onclite and res750) else (1520 if (onclite and native) else 2436)))),
-        ])])
+        ]),
+    ] + ([
+            # launchd only loads com.apple.wifid (_LimitLoadToDeviceTree) when
+            # an /arm-io child named "wlan" or "marconi-wifi" exists. The radio
+            # is the kernel's WCN36xx driver (onclite_wifi=1); wifid reaches it
+            # through the SIOCGA80211/SIOCSA80211 ioctls on en0.
+            node('wlan', [
+                ph(),
+                ('device_type', cstr('wlan')),
+                ('compatible', cstr('wlan-pcie-uart,onclite-wcn36xx')),
+                ('module-instance', cstr('onclite-wcn')),
+                ('wlan.txFailEvent.enabled', u32(1)),
+                ('wlan.background-scan-cache', u32(1)),
+            ]),
+            node('marconi-wifi', [ph(), ('device_type', cstr('marconi-wifi'))]),
+        ] if onclite else []))
 
     fbcon = node('sweet-fbcon', [
         ph(),

@@ -1,0 +1,345 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -57,6 +57,8 @@
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <sys/proc.h>
+ #if defined(ONCLITE)
+ #include <pexpert/device_tree.h>
+@@ -74,6 +76,12 @@
+ #define ONC_SPLASH_LO           0x90000000UL
+ #define ONC_SPLASH_HI           0x91400000UL
+ static const uint32_t onc_pipes[] = { 0x05000, 0x15000, 0x17000, 0x25000 };     /* VIG0 RGB0 RGB1 DMA0 */
++static const uint32_t onc_intfs[] = { 0x6b000, 0x6b800, 0x6c000 };              /* INTF0 INTF1(DSI) INTF2 */
++#define ONC_INTF_MAP_PA         0x01a68000UL    /* 16 KiB-aligned window covering INTF0..2 */
++#define ONC_INTF_MAP_SIZE       0x8000UL
++#define ONC_INTF_TIMING_EN      0x000u
++#define ONC_INTF_FRAME_COUNT    0x0acu
++#define ONC_INTF_LINE_COUNT     0x0b0u
+ #endif
+ 
+ enum {
+@@ -174,6 +180,20 @@
+ 	SweetSurface *fPrevSurface;   /* retained one extra flip so MDP5 finishes scanout */
+ 	uint64_t      fShownPhys;
+ 	uint32_t      fShownStride;
++	/* PR #834 (INTF frame/line phase lock), #103 (swap wait), #77 (0-leeway vsync thread) */
++	volatile uint32_t *fIntf;
++	uint32_t      fIntfVTotal;
++	uint32_t      fIntfLastFrame;
++	uint64_t      fIntfLastFrameAbs;
++	uint64_t      fIntfPeriodAbs;
++	uint64_t      fVsyncPeriodAbs;
++	uint64_t      fVsyncNextAbs;
++	bool          fSwapWaitOn;
++	bool          fVsyncThreadOn;
++	uint8_t       fVsyncWaitToken;
++	static void vsyncThread(void *arg, wait_result_t wr);
++	void vsyncTick(void);
++	uint64_t nextVsyncDeadline(uint64_t now);
+ 	bool panelSetup(void);
+ 	void vig0Flip(uint64_t pa, uint32_t stride);
+ 	void panelCopy(void);
+@@ -332,6 +352,47 @@
+ 				IOLog("ONCLITE FB: onclitezero refused (CTL0=0x%x)\n", fZCtl != NULL ? fZCtl[0] : 0);
+ 			}
+ 		}
++		fIntf = NULL;
++		fIntfVTotal = fPanelH + 40u;
++		fIntfLastFrame = 0;
++		fIntfLastFrameAbs = 0;
++		fIntfPeriodAbs = 0;
++		uint32_t te_on = 1;
++		(void)PE_parse_boot_argn("onclite_vsync_te", &te_on, sizeof(te_on));
++		if (te_on != 0) {
++			vm_offset_t intf_win = ml_io_map(ONC_INTF_MAP_PA, ONC_INTF_MAP_SIZE);
++			for (unsigned int i = 0; intf_win != 0 && i < sizeof(onc_intfs) / sizeof(onc_intfs[0]); i++) {
++				volatile uint32_t *intf = (volatile uint32_t *)(intf_win + (ONC_MDP_PA + onc_intfs[i] - ONC_INTF_MAP_PA));
++				if ((intf[ONC_INTF_TIMING_EN / 4] & 1u) == 0) {
++					continue;
++				}
++				uint32_t f0 = intf[ONC_INTF_FRAME_COUNT / 4];
++				uint32_t l0 = intf[ONC_INTF_LINE_COUNT / 4];
++				uint32_t max_l = l0;
++				uint32_t f1 = f0;
++				for (int t = 0; t < 25; t++) {
++					IODelay(1000);
++					uint32_t lc = intf[ONC_INTF_LINE_COUNT / 4];
++					if (lc > max_l && lc <= 4096u) {
++						max_l = lc;
++					}
++					f1 = intf[ONC_INTF_FRAME_COUNT / 4];
++				}
++				if (f1 != f0 || max_l != l0) {
++					fIntf = intf;
++					if (max_l > fIntfVTotal) {
++						fIntfVTotal = max_l;
++					}
++					fIntfLastFrame = f1;
++					IOLog("ONCLITE FB: vsync TE lock on INTF%u (0x%x): frame %u->%u max_line=%u\n",
++					    i, (unsigned)(ONC_MDP_PA + onc_intfs[i]), f0, f1, max_l);
++					break;
++				}
++			}
++			if (fIntf == NULL) {
++				IOLog("ONCLITE FB: vsync TE lock unavailable; using 0-leeway absolute deadline\n");
++			}
++		}
+ 	}
+ 	return true;
+ }
+@@ -600,12 +663,11 @@
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 10;
+-	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	/*
+ 	 * CoreAnimation renders a frame per vsync while anything animates. On
+ 	 * onclite every frame is drawn by the CPU (no GPU), so vsync defaults to
+-	 * 20 Hz there: a third of the rendering work of 60 Hz.
++	 * 20 Hz there; when onclitezero=1 (VIG0 hardware page-flip), default
++	 * sweetfb_hz to vsync_hz so flips are never capped at 10 Hz.
+ 	 */
+ #if defined(ONCLITE)
+ 	uint32_t vsync_hz = 20;
+@@ -616,9 +678,39 @@
+ 	if (vsync_hz == 0 || vsync_hz > 60) {
+ 		vsync_hz = 60;
+ 	}
++#if defined(ONCLITE)
++	uint32_t hz = fZeroOn ? vsync_hz : 10;
++#else
++	uint32_t hz = 10;
++#endif
++	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fVsyncUS = vsync_hz == 60 ? SWEET_FB_VSYNC_US : 1000000 / vsync_hz;
+ 	fFlushTicks = (hz == 0 || hz >= vsync_hz) ? 1 : vsync_hz / hz;
++#if defined(ONCLITE)
++	nanoseconds_to_absolutetime((uint64_t)fVsyncUS * 1000ULL, &fVsyncPeriodAbs);
++	fIntfPeriodAbs = fVsyncPeriodAbs;
++	fVsyncNextAbs = mach_absolute_time() + fVsyncPeriodAbs;
++	uint32_t swap_wait = fZeroOn ? 1 : 0;
++	(void)PE_parse_boot_argn("onclite_swap_wait", &swap_wait, sizeof(swap_wait));
++	fSwapWaitOn = (swap_wait != 0);
++	fVsyncThreadOn = false;
++	uint32_t jitter_fix = 1;
++	(void)PE_parse_boot_argn("onclite_vsync_noleeway", &jitter_fix, sizeof(jitter_fix));
++	if (jitter_fix != 0) {
++		thread_t th = THREAD_NULL;
++		if (kernel_thread_start(AppleCLCD::vsyncThread, this, &th) == KERN_SUCCESS) {
++			fVsyncThreadOn = true;
++			thread_deallocate(th);
++			IOLog("ONCLITE FB: vsync 0-leeway thread active (swap_wait=%d flush_ticks=%u te=%d)\n",
++			    fSwapWaitOn ? 1 : 0, fFlushTicks, fIntf != NULL ? 1 : 0);
++		}
++	}
++	if (!fVsyncThreadOn) {
++		fVsync->setTimeoutUS(fVsyncUS);
++	}
++#else
+ 	fVsync->setTimeoutUS(fVsyncUS);
++#endif
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -644,11 +736,97 @@
+ 	return true;
+ }
+ 
++#if defined(ONCLITE)
++uint64_t
++AppleCLCD::nextVsyncDeadline(uint64_t now)
++{
++	uint64_t period = fVsyncPeriodAbs;
++	if (fIntf != NULL && !fPowerOff) {
++		uint32_t f0 = fIntf[ONC_INTF_FRAME_COUNT / 4];
++		uint32_t line = fIntf[ONC_INTF_LINE_COUNT / 4];
++		uint32_t f1 = fIntf[ONC_INTF_FRAME_COUNT / 4];
++		if (f1 != f0) {
++			f0 = f1;
++			line = fIntf[ONC_INTF_LINE_COUNT / 4];
++		}
++		if (line > fIntfVTotal && line <= 4096u) {
++			fIntfVTotal = line;
++		}
++		if (f0 != fIntfLastFrame) {
++			if (fIntfLastFrameAbs != 0 && (uint32_t)(f0 - fIntfLastFrame) == 1u) {
++				uint64_t dt = now - fIntfLastFrameAbs;
++				uint64_t lo = period / 2u;
++				uint64_t hi = period * 3u / 2u;
++				if (dt >= lo && dt <= hi) {
++					fIntfPeriodAbs = (fIntfPeriodAbs * 7ULL + dt) / 8ULL;
++				}
++			}
++			fIntfLastFrame = f0;
++			fIntfLastFrameAbs = now;
++		}
++		uint64_t hwPeriod = fIntfPeriodAbs ? fIntfPeriodAbs : period;
++		uint32_t vtotal = fIntfVTotal > 64u ? fIntfVTotal : (fPanelH + 40u);
++		if (line <= vtotal && hwPeriod >= period / 2u) {
++			uint32_t rem = (vtotal > line) ? (vtotal - line) : 1u;
++			uint64_t waitAbs = ((uint64_t)rem * hwPeriod) / vtotal;
++			/* Avoid double-firing within the same refresh interval (PR #834). */
++			if (waitAbs < hwPeriod / 10u) {
++				waitAbs += hwPeriod;
++			}
++			if (waitAbs > hwPeriod * 3u / 2u) {
++				waitAbs = hwPeriod;
++			}
++			fVsyncNextAbs = now + waitAbs;
++			return fVsyncNextAbs;
++		}
++	}
++	/* Fixed absolute deadline (zero cumulative drift). */
++	fVsyncNextAbs += period;
++	if (fVsyncNextAbs <= now || fVsyncNextAbs - now > period * 2u) {
++		fVsyncNextAbs = now + period;
++	}
++	return fVsyncNextAbs;
++}
++
++void
++AppleCLCD::vsyncThread(void *arg, __unused wait_result_t wr)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	for (;;) {
++		uint64_t now = mach_absolute_time();
++		uint64_t wake = fb->nextVsyncDeadline(now);
++		if (wake > now) {
++			if (assert_wait_deadline_with_leeway((event_t)&fb->fVsyncWaitToken,
++			    THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		}
++		fb->vsyncTick();
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
++	fb->vsyncTick();
++	if (!fb->fVsyncThreadOn) {
++		sender->setTimeoutUS(fb->fVsyncUS);
++	}
++}
++
++void
++AppleCLCD::vsyncTick(void)
++{
++	AppleCLCD *fb = this;
+ 	uint64_t now = mach_absolute_time();
++#else
++void
++AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t now = mach_absolute_time();
++#endif
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+@@ -681,7 +859,6 @@
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(fb->fVsyncUS);
+ 		return;
+ #endif
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+@@ -701,7 +878,9 @@
+ 			fb->panelCopy();
+ #endif
+ 		}
++#if !defined(ONCLITE)
+ 		sender->setTimeoutUS(fb->fVsyncUS);
++#endif
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+@@ -711,6 +890,9 @@
+ 		if (rec != NULL) {
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
++#if defined(ONCLITE)
++			IOLockWakeup(fb->fLock, &fb->fDirty, false);
++#endif
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+@@ -721,7 +903,9 @@
+ 		fb->panelCopy();
+ #endif
+ 	}
++#if !defined(ONCLITE)
+ 	sender->setTimeoutUS(fb->fVsyncUS);
++#endif
+ }
+ 
+ void
+@@ -765,6 +949,17 @@
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++#if defined(ONCLITE)
++	if (fSwapWaitOn && fDirty && !fPowerOff) {
++		uint64_t waitDeadline = 0;
++		clock_interval_to_deadline(20, NSEC_PER_MSEC, &waitDeadline);
++		while (fDirty && !fPowerOff) {
++			if (IOLockSleepDeadline(fLock, &fDirty, waitDeadline, THREAD_ABORTSAFE) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++	}
++#endif
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+@@ -1036,6 +1231,11 @@
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++#if defined(ONCLITE)
++				if (off) {
++					IOLockWakeup(fFB->fLock, &fFB->fDirty, false);
++				}
++#endif
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+--- a/iokit/Kernel/arm/VinceGPU.cpp
++++ b/iokit/Kernel/arm/VinceGPU.cpp
+@@ -298,9 +298,13 @@
+ gpuWait(uint32_t fence, int64_t patienceMs)
+ {
+ 	static int64_t spinUs = -1;
++	static uint32_t timeoutsLogged = 0;
+ 	if (spinUs < 0) {
+ 		uint32_t v = 0;
+ 		spinUs = PE_parse_boot_argn("vincepoll", &v, sizeof(v)) ? (int64_t)v : 0;
++	}
++	if (patienceMs > 2000) {
++		patienceMs = 2000;
+ 	}
+ 	uint64_t start = mach_absolute_time();
+ 	while (!vince_gpu_done(fence)) {
+@@ -308,7 +312,13 @@
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
+ 		elapsedMs = elapsedNs / NSEC_PER_MSEC;
+ 		if ((int64_t)elapsedMs >= patienceMs) {
+-			return vince_gpu_done(fence);
++			bool done = vince_gpu_done(fence);
++			if (!done && timeoutsLogged < 16 && patienceMs >= 500) {
++				timeoutsLogged++;
++				IOLog("VinceGPU: fence %u timed out after %lld ms (last=%u)\n",
++				    fence, (long long)elapsedMs, vince_gpu_last());
++			}
++			return done;
+ 		}
+ 		if (spinUs > 0 && (int64_t)(elapsedNs / 1000) < spinUs) {
+ 			IODelay(25);

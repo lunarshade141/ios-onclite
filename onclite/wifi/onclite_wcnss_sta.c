@@ -146,10 +146,17 @@ sta_state(struct redwood_sta_state *state)
 static unsigned
 sta_channels(struct redwood_sta_channel *channels, unsigned most)
 {
+	uint32_t xo_arg = 192u;
+	(void)PE_parse_boot_argn("onclite_xo", &xo_arg, sizeof(xo_arg));
+	bool only_24g = (xo_arg != 48u);
 	unsigned n = 0;
-	for (; n < most && n < sizeof(sta_freqs) / sizeof(sta_freqs[0]); n++) {
-		channels[n].frequency = sta_freqs[n];
+	for (unsigned i = 0; n < most && i < sizeof(sta_freqs) / sizeof(sta_freqs[0]); i++) {
+		if (only_24g && sta_freqs[i] >= 4000u) {
+			continue;
+		}
+		channels[n].frequency = sta_freqs[i];
 		channels[n].flags = REDWOOD_STA_CHANNEL_PASSIVE;
+		n++;
 	}
 	return n;
 }

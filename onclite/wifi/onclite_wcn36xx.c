@@ -161,6 +161,7 @@ static struct {
 
 	bool                api_ready;
 	bool                poll_run;
+	bool                is_24g_only;
 	volatile int        state;
 	volatile bool       scanning;
 
@@ -373,6 +374,7 @@ configure_iris_xo(void)
 	uint32_t xo_arg = 192u;
 	(void)PE_parse_boot_argn("onclite_xo", &xo_arg, sizeof(xo_arg));
 	bool use_48 = (xo_arg == 48u);
+	gw.is_24g_only = !use_48;
 
 	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, 0u);
 	uint32_t val = WCNSS_PMU_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_IRIS_XO_EN;
@@ -872,9 +874,11 @@ hal_feature_caps(void)
 {
 	lck_mtx_lock(&wifi_hal_lock);
 	uint32_t caps[HAL_CAPS_SIZE] = { 0 };
-	caps[HAL_FEAT_DOT11AC / 32u] |= (1u << (HAL_FEAT_DOT11AC % 32u));
+	if (!gw.is_24g_only) {
+		caps[HAL_FEAT_DOT11AC / 32u] |= (1u << (HAL_FEAT_DOT11AC % 32u));
+		caps[HAL_FEAT_WLAN_CH144 / 32u] |= (1u << (HAL_FEAT_WLAN_CH144 % 32u));
+	}
 	caps[HAL_FEAT_STA_POWERSAVE / 32u] |= (1u << (HAL_FEAT_STA_POWERSAVE % 32u));
-	caps[HAL_FEAT_WLAN_CH144 / 32u] |= (1u << (HAL_FEAT_WLAN_CH144 % 32u));
 	caps[HAL_FEAT_ANTENNA_DIVERSITY / 32u] |= (1u << (HAL_FEAT_ANTENNA_DIVERSITY % 32u));
 	hal_init_hdr(gw.hal_buf, HAL_FEATURE_CAPS_REQ, HAL_MSG_VER0, 8u + sizeof(caps));
 	memcpy(gw.hal_buf + 8, caps, sizeof(caps));
@@ -1788,7 +1792,10 @@ int
 onclite_wlan_scan(const struct redwood_sta_scan *what)
 {
 	if (!gw.api_ready) return ENXIO;
-	static const uint8_t default_chs[] = {
+	static const uint8_t default_chs_24[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+	};
+	static const uint8_t default_chs_all[] = {
 		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
 		36, 40, 44, 48, 149, 153, 157, 161, 165
 	};
@@ -1796,11 +1803,21 @@ onclite_wlan_scan(const struct redwood_sta_scan *what)
 	unsigned nch = 0;
 	if (what != NULL && what->frequency_count > 0u) {
 		for (unsigned i = 0; i < what->frequency_count && nch < 64u; i++) {
+			if (gw.is_24g_only && what->frequencies[i] >= 4000u) {
+				continue;
+			}
 			chs[nch++] = freq_to_chan(what->frequencies[i]);
 		}
+		if (nch == 0u) {
+			nch = (unsigned)sizeof(default_chs_24);
+			memcpy(chs, default_chs_24, nch);
+		}
+	} else if (gw.is_24g_only) {
+		nch = (unsigned)sizeof(default_chs_24);
+		memcpy(chs, default_chs_24, nch);
 	} else {
-		nch = (unsigned)sizeof(default_chs);
-		memcpy(chs, default_chs, nch);
+		nch = (unsigned)sizeof(default_chs_all);
+		memcpy(chs, default_chs_all, nch);
 	}
 	uint8_t oper = (gw.state == S_UP && gw.j_chan) ? gw.j_chan : 1u;
 	bool passive = (what != NULL && what->passive);

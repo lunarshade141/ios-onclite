@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..e2674ee
 --- /dev/null
 +++ b/bsd/dev/redwood_apple80211.c
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,755 @@
 +/*
 + * Darwin-on-redwood: Apple80211, answered in the kernel.
 + *
@@ -78,7 +78,8 @@ index 0000000..e2674ee
 +		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
 +		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
 +		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-+		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
++		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 96, "VIRTUAL_IF_ROLE" },
++		{ 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" },
 +		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 +	};
 +
@@ -330,6 +331,21 @@ index 0000000..e2674ee
 +	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 +		request->req_val = 1;
 +		return 0;
++	case 96:                                /* VIRTUAL_IF_ROLE: primary non-virtual station interface */
++		request->req_val = 0;
++		return 0;
++	case 97: {                              /* VIRTUAL_IF_PARENT: interface name (16 B) */
++		char parent[16] = { 0 };
++		strlcpy(parent, interface_name, sizeof(parent));
++		return give(request, parent, sizeof(parent));
++	}
++	case 106: {                             /* RSSI_BOUNDS (16 B): version, lower/upper dBm, reserved */
++		struct {
++			uint32_t version;
++			int32_t lower, upper, reserved;
++		} answer = { .version = 1, .lower = -100, .upper = -10, .reserved = 0 };
++		return give(request, &answer, sizeof(answer));
++	}
 +	case 27:
 +	case 254: {                             /* the channels the radio may tune to */
 +		struct apple80211_channels *answer;
@@ -4589,7 +4605,7 @@ diff --git a/bsd/dev/onclite_wcn36xx.c b/bsd/dev/onclite_wcn36xx.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcn36xx.c
-@@ -0,0 +1,1981 @@
+@@ -0,0 +1,1998 @@
 +/*
 + * Full WCN3680B (Pronto v3) Wi-Fi driver for Redmi 7 (onclite, SDM632).
 + *
@@ -4753,6 +4769,7 @@ new file mode 100644
 +
 +	bool                api_ready;
 +	bool                poll_run;
++	bool                is_24g_only;
 +	volatile int        state;
 +	volatile bool       scanning;
 +
@@ -4965,6 +4982,7 @@ new file mode 100644
 +	uint32_t xo_arg = 192u;
 +	(void)PE_parse_boot_argn("onclite_xo", &xo_arg, sizeof(xo_arg));
 +	bool use_48 = (xo_arg == 48u);
++	gw.is_24g_only = !use_48;
 +
 +	wcn_wr32(gw.pmu_va, WCNSS_PMU_CFG_OFF, 0u);
 +	uint32_t val = WCNSS_PMU_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_IRIS_XO_EN;
@@ -5464,9 +5482,11 @@ new file mode 100644
 +{
 +	lck_mtx_lock(&wifi_hal_lock);
 +	uint32_t caps[HAL_CAPS_SIZE] = { 0 };
-+	caps[HAL_FEAT_DOT11AC / 32u] |= (1u << (HAL_FEAT_DOT11AC % 32u));
++	if (!gw.is_24g_only) {
++		caps[HAL_FEAT_DOT11AC / 32u] |= (1u << (HAL_FEAT_DOT11AC % 32u));
++		caps[HAL_FEAT_WLAN_CH144 / 32u] |= (1u << (HAL_FEAT_WLAN_CH144 % 32u));
++	}
 +	caps[HAL_FEAT_STA_POWERSAVE / 32u] |= (1u << (HAL_FEAT_STA_POWERSAVE % 32u));
-+	caps[HAL_FEAT_WLAN_CH144 / 32u] |= (1u << (HAL_FEAT_WLAN_CH144 % 32u));
 +	caps[HAL_FEAT_ANTENNA_DIVERSITY / 32u] |= (1u << (HAL_FEAT_ANTENNA_DIVERSITY % 32u));
 +	hal_init_hdr(gw.hal_buf, HAL_FEATURE_CAPS_REQ, HAL_MSG_VER0, 8u + sizeof(caps));
 +	memcpy(gw.hal_buf + 8, caps, sizeof(caps));
@@ -6380,7 +6400,10 @@ new file mode 100644
 +onclite_wlan_scan(const struct redwood_sta_scan *what)
 +{
 +	if (!gw.api_ready) return ENXIO;
-+	static const uint8_t default_chs[] = {
++	static const uint8_t default_chs_24[] = {
++		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
++	};
++	static const uint8_t default_chs_all[] = {
 +		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
 +		36, 40, 44, 48, 149, 153, 157, 161, 165
 +	};
@@ -6388,11 +6411,21 @@ new file mode 100644
 +	unsigned nch = 0;
 +	if (what != NULL && what->frequency_count > 0u) {
 +		for (unsigned i = 0; i < what->frequency_count && nch < 64u; i++) {
++			if (gw.is_24g_only && what->frequencies[i] >= 4000u) {
++				continue;
++			}
 +			chs[nch++] = freq_to_chan(what->frequencies[i]);
 +		}
++		if (nch == 0u) {
++			nch = (unsigned)sizeof(default_chs_24);
++			memcpy(chs, default_chs_24, nch);
++		}
++	} else if (gw.is_24g_only) {
++		nch = (unsigned)sizeof(default_chs_24);
++		memcpy(chs, default_chs_24, nch);
 +	} else {
-+		nch = (unsigned)sizeof(default_chs);
-+		memcpy(chs, default_chs, nch);
++		nch = (unsigned)sizeof(default_chs_all);
++		memcpy(chs, default_chs_all, nch);
 +	}
 +	uint8_t oper = (gw.state == S_UP && gw.j_chan) ? gw.j_chan : 1u;
 +	bool passive = (what != NULL && what->passive);
@@ -6575,7 +6608,7 @@ diff --git a/bsd/dev/onclite_wcnss_sta.c b/bsd/dev/onclite_wcnss_sta.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/onclite_wcnss_sta.c
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,257 @@
 +/*
 + * onclite: redwood_sta.h / redwood_net.h adapter over onclite_wcn36xx.c
 + * (mirrors ios-topaz's topaz_sta.c). Gated behind boot-arg onclite_wifi=1.
@@ -6724,10 +6757,17 @@ new file mode 100644
 +static unsigned
 +sta_channels(struct redwood_sta_channel *channels, unsigned most)
 +{
++	uint32_t xo_arg = 192u;
++	(void)PE_parse_boot_argn("onclite_xo", &xo_arg, sizeof(xo_arg));
++	bool only_24g = (xo_arg != 48u);
 +	unsigned n = 0;
-+	for (; n < most && n < sizeof(sta_freqs) / sizeof(sta_freqs[0]); n++) {
-+		channels[n].frequency = sta_freqs[n];
++	for (unsigned i = 0; n < most && i < sizeof(sta_freqs) / sizeof(sta_freqs[0]); i++) {
++		if (only_24g && sta_freqs[i] >= 4000u) {
++			continue;
++		}
++		channels[n].frequency = sta_freqs[i];
 +		channels[n].flags = REDWOOD_STA_CHANNEL_PASSIVE;
++		n++;
 +	}
 +	return n;
 +}
