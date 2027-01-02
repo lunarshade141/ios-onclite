@@ -1299,6 +1299,8 @@ dxe_setup_ring(struct dxe_ring *r, uint32_t desc_off, uint32_t num, uint32_t ctr
     uint32_t ctrl_bd, uint32_t ctrl_pkt, uint32_t reg_ctrl, uint32_t def_ctrl,
     uint32_t bd_off, uint32_t pkt_off, bool is_rx)
 {
+	uint32_t tx_wq = DXE_WQ_TX_PRONTO_V3;
+	(void)PE_parse_boot_argn("onclite_tx_wq", &tx_wq, sizeof(tx_wq));
 	r->desc = (struct wcnss_dxe_desc *)(gw.dma_va + desc_off);
 	r->desc_pa = (uint32_t)(gw.dma_pa + desc_off);
 	r->num = num;
@@ -1320,7 +1322,7 @@ dxe_setup_ring(struct dxe_ring *r, uint32_t desc_off, uint32_t num, uint32_t ctr
 			d->src_addr_l = (reg_ctrl == DXE_RX_LOW_OFF) ? DXE_WQ_RX_LOW : DXE_WQ_RX_HIGH;
 			d->dst_addr_l = (uint32_t)(gw.dma_pa + pkt_off + i * DXE_PKT_SIZE);
 		} else {
-			d->dst_addr_l = DXE_WQ_TX_PRONTO_V3;
+			d->dst_addr_l = tx_wq;
 		}
 		if (i > 0) {
 			r->desc[i - 1].phy_next_l = r->desc_pa + i * 32u;
@@ -1362,10 +1364,12 @@ dxe_init(void)
 	dxe_setup_ring(&gw.rx_h, DMA_OFF_DESC_RXH, DXE_NUM_RX_H, DXE_DESC_CTRL_RX_H,
 	    0, 0, DXE_RX_HIGH_OFF, DXE_CH_DEF_CTL_RX_H, 0, DMA_OFF_PKT_RXH, true);
 
+	uint32_t tx_wq = DXE_WQ_TX_PRONTO_V3;
+	(void)PE_parse_boot_argn("onclite_tx_wq", &tx_wq, sizeof(tx_wq));
 	wcn_wr32(gw.dxe_va, DXE_TX_LOW_OFF + DXE_CH_NEXT_DESC_OFF, gw.tx_l.desc_pa);
-	wcn_wr32(gw.dxe_va, DXE_TX_LOW_OFF + DXE_CH_DEST_ADDR_OFF, DXE_WQ_TX_PRONTO_V3);
+	wcn_wr32(gw.dxe_va, DXE_TX_LOW_OFF + DXE_CH_DEST_ADDR_OFF, tx_wq);
 	wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_NEXT_DESC_OFF, gw.tx_h.desc_pa);
-	wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_DEST_ADDR_OFF, DXE_WQ_TX_PRONTO_V3);
+	wcn_wr32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_DEST_ADDR_OFF, tx_wq);
 
 	wcn_wr32(gw.dxe_va, DXE_RX_LOW_OFF + DXE_CH_NEXT_DESC_OFF, gw.rx_l.desc_pa);
 	wcn_wr32(gw.dxe_va, DXE_RX_LOW_OFF + DXE_CH_SRC_ADDR_OFF, DXE_WQ_RX_LOW);
@@ -1452,11 +1456,13 @@ dxe_tx_raw(bool is_low, const uint8_t *frame, uint32_t flen, uint8_t hdr_len, bo
 	dma_flush(bd_off, sizeof(bd));
 	dma_flush(pkt_off, flen);
 
+	uint32_t tx_wq = DXE_WQ_TX_PRONTO_V3;
+	(void)PE_parse_boot_argn("onclite_tx_wq", &tx_wq, sizeof(tx_wq));
 	r->desc[idx_bd].src_addr_l = (uint32_t)(gw.dma_pa + bd_off);
-	r->desc[idx_bd].dst_addr_l = DXE_WQ_TX_PRONTO_V3;
+	r->desc[idx_bd].dst_addr_l = tx_wq;
 	r->desc[idx_bd].fr_len = (uint32_t)sizeof(bd);
 	r->desc[idx_pkt].src_addr_l = (uint32_t)(gw.dma_pa + pkt_off);
-	r->desc[idx_pkt].dst_addr_l = DXE_WQ_TX_PRONTO_V3;
+	r->desc[idx_pkt].dst_addr_l = tx_wq;
 	r->desc[idx_pkt].fr_len = flen;
 	__asm__ volatile("dsb sy" ::: "memory");
 	r->desc[idx_pkt].ctrl = r->ctrl_pkt;
@@ -2162,22 +2168,28 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 	if (rc != 0) return rc;
 
 	uint32_t before = gw.j_done_seq;
+	uint32_t tx_max = 1u;
+	(void)PE_parse_boot_argn("onclite_tx_max", &tx_max, sizeof(tx_max));
+	uint32_t tx_comp_arg = 1u;
+	(void)PE_parse_boot_argn("onclite_tx_comp", &tx_comp_arg, sizeof(tx_comp_arg));
 	gw.diag_rx_l = gw.diag_rx_h = gw.diag_nonbcn = 0;
 	gw.txh_rate_override = 0;
 	gw.txh_use_bss_sta = false;
-	gw.txh_tx_comp = false;
+	gw.txh_tx_comp = (tx_comp_arg != 0u);
 	gw.state = S_AUTH;
 	send_auth_req();
-	printf("ONCLITE WIFI: auth req sent (self=%u/%u bss=%u/%u/%u)\n",
-	    gw.self_sta_idx, gw.self_dpu_idx, gw.bss_idx, gw.bss_sta_idx, gw.bss_dpu_idx);
+	printf("ONCLITE WIFI: auth req sent (self=%u/%u bss=%u/%u/%u comp=%d max=%u)\n",
+	    gw.self_sta_idx, gw.self_dpu_idx, gw.bss_idx, gw.bss_sta_idx, gw.bss_dpu_idx,
+	    gw.txh_tx_comp, tx_max);
 	onclite_logdump_panic_flush();
 	bool dumped_tx = false;
+	unsigned sent = 1u;
 	for (int i = 0; i < 200 && gw.j_done_seq == before; i++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 		if (!dumped_tx && i == 2) {
 			dumped_tx = true;
 			dma_flush(DMA_OFF_DESC_TXH, 64u);
-			printf("ONCLITE WIFI: TX_H@150ms ch4=%#x en=%#x done=%#x err=%#x raw=%#x next=%#x d0=%#x d1=%#x irq=%u/%#x rx=%u/%u nb=%u\n",
+			printf("ONCLITE WIFI: TX_H@150ms ch4=%#x en=%#x done=%#x err=%#x raw=%#x next=%#x d0=%#x d1=%#x irq=%u/%#x rx=%u/%u nb=%u smp2p=%#x\n",
 			    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_STATUS_OFF),
 			    wcn_rd32(gw.dxe_va, DXE_CH_EN),
 			    wcn_rd32(gw.dxe_va, DXE_CH_DONE),
@@ -2186,7 +2198,8 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 			    wcn_rd32(gw.dxe_va, DXE_TX_HIGH_OFF + DXE_CH_NEXT_DESC_OFF),
 			    gw.tx_h.desc[0].ctrl, gw.tx_h.desc[1].ctrl,
 			    gw.diag_txh_irq, gw.diag_txh_last_st,
-			    gw.diag_rx_l, gw.diag_rx_h, gw.diag_nonbcn);
+			    gw.diag_rx_l, gw.diag_rx_h, gw.diag_nonbcn,
+			    wcnss_smp2p_read_in(&gw.ipc));
 			if (gw.tx_h.desc[0].ctrl & DXE_CTRL_VLD) {
 				/* DXE hasn't consumed desc[0]; pulse SMSM TX_ENABLE and re-kick doorbell */
 				wcnss_smsm_update_apps(&gw.ipc, WCNSS_SMSM_WLAN_TX_ENABLE, WCNSS_SMSM_WLAN_TX_ENABLE);
@@ -2195,7 +2208,8 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 			}
 			onclite_logdump_panic_flush();
 		}
-		if (gw.state == S_AUTH && (i == 15 || i == 35 || i == 55 || i == 75)) {
+		if (gw.state == S_AUTH && sent < tx_max && (i == 15 || i == 35 || i == 55 || i == 75)) {
+			sent++;
 			if (i == 15) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = false; gw.txh_rate_override = 0; }
 			if (i == 35) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = true;  gw.txh_rate_override = 0; }
 			if (i == 55) { gw.txh_tx_comp = false; gw.txh_use_bss_sta = false; gw.txh_rate_override = (uint8_t)(DXE_BD_RATE_CTRL + 1u); }

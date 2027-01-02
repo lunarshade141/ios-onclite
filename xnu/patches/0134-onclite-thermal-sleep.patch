@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 --- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -393,4 +393,8 @@
+@@ -354,4 +354,8 @@
  	{ 15552, 0x51, 920 }, { 18048, 0x5e, 990 },
  };
 +
@@ -10,7 +10,7 @@ diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPl
 +static bool onclite_gold_throttled;
  
  /* VDD_APC in mV from S5 (SPMI SID 1 periph 0x20), or 0 if not decodable. */
-@@ -422,7 +426,9 @@
+@@ -424,7 +428,9 @@
  	volatile uint32_t *cfg = (volatile uint32_t *)(clk + (GOLD_MUX_CFG & 0xfff));
  	volatile uint32_t *cmd = (volatile uint32_t *)(clk + (GOLD_MUX_CMD & 0xfff));
  	if (((*cfg >> 8) & 7) == 5) {
@@ -135,7 +135,7 @@ diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPl
 +		IOSleep(2000);
 +	}
 +}
-@@ -526,7 +637,11 @@
+@@ -525,7 +636,11 @@
  	onclite_gold_clock();
  	thread_t later;
  	if (kernel_thread_start(onclite_ldo_report_later, NULL, &later) == KERN_SUCCESS) {
