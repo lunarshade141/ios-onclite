@@ -17,7 +17,7 @@
  	extern void onclite_wifi_init(void);
  	onclite_wifi_init();
  	return 0;
-@@ -1241,6 +1244,192 @@
+@@ -1241,6 +1244,190 @@
  	return 0;
  }
  
@@ -186,8 +186,7 @@
 +	}
 +	lck_mtx_unlock(&onclite_emmc_lock);
 +	if (onc_ld_lba == 0) {
-+		printf("ONCLITE LOGDUMP: partition unavailable (err=%d blks=%llu)
-+", err, blks);
++		printf("ONCLITE LOGDUMP: partition unavailable (err=%d blks=%llu)\n", err, blks);
 +		return;
 +	}
 +	onc_plog_va = (volatile struct onc_plog_hdr *)ml_io_map(ONC_PLOG_PA, ONC_PLOG_ZONE_SIZE);
@@ -197,8 +196,7 @@
 +	onc_ld_seq = best_seq + 1u;
 +	onc_ld_slot = onc_ld_seq & 1u;
 +	onc_ld_started = true;
-+	printf("ONCLITE LOGDUMP: saving boot seq=%u to slot %u (lba 0x%llx; prev seq=%u size=%u)
-+",
++	printf("ONCLITE LOGDUMP: saving boot seq=%u to slot %u (lba 0x%llx; prev seq=%u size=%u)\n",
 +	    onc_ld_seq, onc_ld_slot, onc_ld_lba + (uint64_t)onc_ld_slot * ONC_LOGDUMP_SLOT_BLKS,
 +	    best_seq, prev_size);
 +	thread_t th = THREAD_NULL;
