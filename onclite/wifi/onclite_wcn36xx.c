@@ -992,7 +992,7 @@ hal_join(const uint8_t bssid[6], uint8_t ch)
 
 static void
 fill_sta_params_v1(struct hal_config_sta_params_v1 *s, const uint8_t bssid[6],
-    uint16_t aid, bool peer, uint32_t enc_type)
+    uint16_t aid, bool peer, uint32_t enc_type, bool is_vht)
 {
 	bzero(s, sizeof(*s));
 	memcpy(s->bssid, bssid, 6);
@@ -1009,12 +1009,14 @@ fill_sta_params_v1(struct hal_config_sta_params_v1 *s, const uint8_t bssid[6],
 	s->sgi_20mhz = 1u;
 	s->encrypt_type = enc_type;
 	s->green_field_capable = 0u;
-	s->mimo_ps = 0u;
+	s->mimo_ps = 0u; /* WCN36XX_HAL_HT_MIMO_PS_STATIC (mainline default) */
 	s->dsss_cck_mode_40mhz = 0u;
 	s->sta_index = peer ? HAL_STA_INVALID_IDX : gw.self_sta_idx;
 	s->bssid_index = gw.bss_idx;
-	s->ldpc_bf_bits = 1u; /* ht_ldpc_enabled */
-	s->supported_rates.op_rate_mode = gw.is_24g_only ? 5u : 7u; /* 11n vs 11ac */
+	/* Mainline wcn36xx_smd_set_sta_default_ht_ldpc_params: 1 only on WCN3680 */
+	s->ldpc_bf_bits = is_vht ? 1u : 0u;
+	/* Mainline enum sta_rate_mode: 4=11bg, 5=11a, 6=11n, 7=11ac */
+	s->supported_rates.op_rate_mode = is_vht ? 7u : 6u;
 	s->supported_rates.dsss_rates[0] = 2u;
 	s->supported_rates.dsss_rates[1] = 4u;
 	s->supported_rates.dsss_rates[2] = 11u;
@@ -1022,113 +1024,147 @@ fill_sta_params_v1(struct hal_config_sta_params_v1 *s, const uint8_t bssid[6],
 	static const uint16_t ofdm[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
 	memcpy(s->supported_rates.ofdm_rates, ofdm, sizeof(ofdm));
 	s->supported_rates.supported_mcs_set[0] = 0xffu;
-	s->supported_rates.vht_rx_mcs_map = gw.is_24g_only ? 0u : 2u;
-	s->supported_rates.vht_tx_mcs_map = gw.is_24g_only ? 0u : 2u;
-	s->vht_capable = gw.is_24g_only ? 0u : 1u;
+	s->supported_rates.vht_rx_mcs_map = is_vht ? 2u : 0u;
+	s->supported_rates.vht_tx_mcs_map = is_vht ? 2u : 0u;
+	s->vht_capable = is_vht ? 1u : 0u;
 }
+
+/* Mainline wcn36xx/hal.h non-WCN3680 size deltas */
+#define WCN36XX_DIFF_STA_V1_NOVHT 10u
+#define WCN36XX_DIFF_BSS_V1_NOVHT 12u
+
+static int bss_good_variant = -1;
+static bool bss_good_vht = false;
 
 static int
 hal_config_bss(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
-    uint8_t ch, uint16_t bintval, uint8_t dtim, bool update, bool is_5g)
+    uint8_t ch, uint16_t bintval, uint8_t dtim, bool update, bool is_5g,
+    uint32_t enc_type)
 {
 	lck_mtx_lock(&wifi_hal_lock);
-	uint32_t total = 8u + (uint32_t)sizeof(struct hal_config_bss_params_v1);
+	uint32_t full_total = 8u + (uint32_t)sizeof(struct hal_config_bss_params_v1);
+	uint32_t novht_total = full_total - WCN36XX_DIFF_BSS_V1_NOVHT; /* 470 B (v1 layout, non-3680) */
 	static const uint8_t rs[12] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 48, 72, 96, 108 };
+	/*
+	 * Mainline wcn36xx_smd_config_bss_v1:
+	 * - Non-WCN3680 (WCN3620/3615/3660): msg_version=0, len=470 (full-12), v1 field order,
+	 *   op_rate_mode=STA_11n(6), ht_ldpc_enabled=0, vht_capable=0.
+	 * - WCN3680: msg_version=1, len=482, v1 field order, op_rate_mode=STA_11ac(7).
+	 */
 	static const struct {
 		uint16_t ver;
+		bool novht;
 		uint32_t nw_24g;
+		uint32_t rate_mode;
 		uint8_t oper_mode;
 		bool peer_sta;
-		bool self_idx_ff;
-		bool force_no_enc;
 		uint8_t ht;
 		const char *tag;
 	} tries[] = {
-		{ HAL_MSG_VER1, 3u, 1u, false, false, false, 1u, "v1-11n-self" },
-		{ HAL_MSG_VER1, 3u, 1u, true,  true,  true,  1u, "v1-11n-peer-noenc" },
-		{ HAL_MSG_VER1, 3u, 0u, false, false, true,  1u, "v1-11n-op0-noenc" },
-		{ HAL_MSG_VER1, 3u, 1u, false, true,  true,  1u, "v1-11n-ff-noenc" },
-		{ HAL_MSG_VER1, 2u, 1u, false, true,  true,  0u, "v1-11g-ff-noht" },
+		{ HAL_MSG_VER0, true,  3u, 6u, 1u, false, 1u, "novht-11n-self" },
+		{ HAL_MSG_VER0, true,  2u, 4u, 1u, false, 0u, "novht-11g-self" },
+		{ HAL_MSG_VER1, false, 3u, 6u, 1u, false, 1u, "v1-11n-self" },
+		{ HAL_MSG_VER0, true,  3u, 6u, 1u, true,  1u, "novht-11n-peer" },
+		{ HAL_MSG_VER1, false, 3u, 7u, 1u, false, 1u, "v1-11ac-self" },
+		{ HAL_MSG_VER1, false, 3u, 6u, 1u, true,  1u, "v1-11n-peer" },
 	};
 	int rc = EIO;
-	unsigned ntry = update ? 1u : (unsigned)(sizeof(tries) / sizeof(tries[0]));
-	for (unsigned t = 0; t < ntry; t++) {
-		bzero(gw.hal_buf, total);
-		hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, tries[t].ver, total);
-		struct hal_config_bss_params_v1 *b = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
-		memcpy(b->bssid, bssid, 6);
-		memcpy(b->self_mac_addr, gw.mac, 6);
-		b->bss_type = 0u; /* INFRASTRUCTURE */
-		b->oper_mode = tries[t].oper_mode;
-		b->nw_type = is_5g ? 0u : tries[t].nw_24g;
-		b->short_slot_time_supported = 1u;
-		b->beacon_interval = bintval ? bintval : 100u;
-		b->dtim_period = dtim ? dtim : 1u;
-		b->oper_channel = ch;
-		b->ssid.length = ssid_len;
-		memcpy(b->ssid.ssid, ssid, ssid_len);
-		b->action = update ? 1u : 0u;
-		b->rateset_num = 12u;
-		memcpy(b->rateset_rate, rs, 12);
-		b->ht = tries[t].ht;
-		b->persona = 0u; /* STA */
-		b->max_tx_power = 20;
-		uint32_t enc = (tries[t].force_no_enc || !gw.j_rsn) ? HAL_ED_NONE : HAL_ED_CCMP;
-		fill_sta_params_v1(&b->sta, bssid, update ? gw.j_aid : 0u, tries[t].peer_sta, enc);
-		if (tries[t].self_idx_ff) {
-			b->sta.sta_index = HAL_STA_INVALID_IDX;
-		}
-		if (!tries[t].ht) {
-			b->sta.ht_capable = 0u;
-		}
-		b->vht_capable = is_5g ? 1u : 0u;
-
-		rc = hal_send_wait(HAL_CONFIG_BSS_RSP, total);
-		if (rc == 0) rc = hal_check_status();
-		if (rc == 0) {
-			if (t > 0u) {
-				printf("ONCLITE WIFI: CONFIG_BSS accepted variant %s\n", tries[t].tag);
+	unsigned n_v1 = (unsigned)(sizeof(tries) / sizeof(tries[0]));
+	unsigned start = (update && bss_good_variant >= 0 && bss_good_variant < (int)n_v1) ? (unsigned)bss_good_variant : 0u;
+	unsigned end = (update && bss_good_variant >= 0 && bss_good_variant < (int)n_v1) ? (start + 1u) : n_v1;
+	bool used_v0 = (update && bss_good_variant == (int)n_v1);
+	if (!used_v0) {
+		for (unsigned t = start; t < end; t++) {
+			uint32_t send_len = tries[t].novht ? novht_total : full_total;
+			bool is_vht = !tries[t].novht && (tries[t].rate_mode == 7u || is_5g);
+			bzero(gw.hal_buf, full_total);
+			hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, tries[t].ver, send_len);
+			struct hal_config_bss_params_v1 *b = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
+			memcpy(b->bssid, bssid, 6);
+			memcpy(b->self_mac_addr, gw.mac, 6);
+			b->bss_type = 0u; /* INFRASTRUCTURE */
+			b->oper_mode = tries[t].oper_mode;
+			b->nw_type = is_5g ? 0u : tries[t].nw_24g;
+			b->short_slot_time_supported = 1u;
+			b->beacon_interval = bintval ? bintval : 100u;
+			b->dtim_period = dtim ? dtim : 1u;
+			b->oper_channel = ch;
+			b->ssid.length = ssid_len;
+			memcpy(b->ssid.ssid, ssid, ssid_len);
+			b->action = update ? 1u : 0u;
+			b->rateset_num = 12u;
+			memcpy(b->rateset_rate, rs, 12);
+			b->ht = tries[t].ht;
+			b->persona = 0u; /* STA */
+			b->max_tx_power = 20;
+			fill_sta_params_v1(&b->sta, bssid, update ? gw.j_aid : 0u,
+			    tries[t].peer_sta, enc_type, is_vht);
+			b->sta.supported_rates.op_rate_mode = tries[t].rate_mode;
+			if (!tries[t].ht) {
+				b->sta.ht_capable = 0u;
 			}
-			break;
+			b->vht_capable = is_vht ? 1u : 0u;
+
+			rc = hal_send_wait(HAL_CONFIG_BSS_RSP, send_len);
+			if (rc == 0) rc = hal_check_status();
+			if (rc == 0) {
+				if (!update) {
+					bss_good_variant = (int)t;
+					bss_good_vht = !tries[t].novht;
+					printf("ONCLITE WIFI: CONFIG_BSS accepted %s (ver=%u len=%u)\n",
+					    tries[t].tag, tries[t].ver, send_len);
+				}
+				break;
+			}
+			printf("ONCLITE WIFI: CONFIG_BSS %s (ver=%u len=%u) failed rc=%d\n",
+			    tries[t].tag, tries[t].ver, send_len, rc);
 		}
-		printf("ONCLITE WIFI: CONFIG_BSS variant %s failed rc=%d\n", tries[t].tag, rc);
 	}
-	if (rc != 0 && !update) {
-		/* Dump full response bytes (up to 29 B) for exact firmware status diagnosis. */
-		printf("ONCLITE WIFI: CONFIG_BSS(total=%u) rsp hex:", total);
-		for (size_t i = 0; i < gw.hal_rsp_len && i < 32u; i++) {
-			printf(" %02x", gw.hal_buf[i]);
+	if ((rc != 0 && !update) || used_v0) {
+		if (!update) {
+			printf("ONCLITE WIFI: CONFIG_BSS last rsp hex:");
+			for (size_t i = 0; i < gw.hal_rsp_len && i < 32u; i++) {
+				printf(" %02x", gw.hal_buf[i]);
+			}
+			printf("\n");
 		}
-		printf("\n");
-		/* Also try genuine v0 struct layout (no 8B VHT rates in sta, no 2B vht tail). */
+		/* Genuine v0 layout (fw 1.2.2.24 only: sta at offset 36 before ssid at 142, total=470 B). */
 		uint32_t v0_sta_len = (uint32_t)offsetof(struct hal_config_sta_params_v1, supported_rates) + 58u;
-		uint32_t v0_total = 8u + (uint32_t)offsetof(struct hal_config_bss_params_v1, sta) + v0_sta_len;
-		bzero(gw.hal_buf, v0_total);
+		uint32_t v0_total = novht_total;
+		bzero(gw.hal_buf, full_total);
 		hal_init_hdr(gw.hal_buf, HAL_CONFIG_BSS_REQ, HAL_MSG_VER0, v0_total);
-		struct hal_config_bss_params_v1 *b0 = (struct hal_config_bss_params_v1 *)(gw.hal_buf + 8);
-		memcpy(b0->bssid, bssid, 6);
-		memcpy(b0->self_mac_addr, gw.mac, 6);
-		b0->bss_type = 0u;
-		b0->oper_mode = 1u;
-		b0->nw_type = is_5g ? 0u : 2u;
-		b0->short_slot_time_supported = 1u;
-		b0->beacon_interval = bintval ? bintval : 100u;
-		b0->dtim_period = dtim ? dtim : 1u;
-		b0->oper_channel = ch;
-		b0->ssid.length = ssid_len;
-		memcpy(b0->ssid.ssid, ssid, ssid_len);
-		b0->rateset_num = 12u;
-		memcpy(b0->rateset_rate, rs, 12);
-		b0->persona = 0u;
-		b0->max_tx_power = 20;
-		fill_sta_params_v1(&b0->sta, bssid, 0u, false, HAL_ED_NONE);
-		b0->sta.ht_capable = 0u;
+		uint8_t *p0 = gw.hal_buf + 8;
+		memcpy(p0 + 0, bssid, 6);
+		memcpy(p0 + 6, gw.mac, 6);
+		p0[16] = 1u; /* oper_mode = STA */
+		uint32_t nw = is_5g ? 0u : 2u;
+		memcpy(p0 + 17, &nw, 4);
+		p0[21] = 1u; /* short_slot_time_supported */
+		uint16_t bi = bintval ? bintval : 100u;
+		memcpy(p0 + 29, &bi, 2);
+		p0[31] = dtim ? dtim : 1u;
+		p0[33] = ch;
+		struct hal_config_sta_params_v1 tmp_sta;
+		fill_sta_params_v1(&tmp_sta, bssid, update ? gw.j_aid : 0u, false, enc_type, false);
+		tmp_sta.ht_capable = 0u;
+		tmp_sta.supported_rates.op_rate_mode = 4u; /* STA_11bg */
+		memcpy(p0 + 36, &tmp_sta, v0_sta_len);
+		p0[142] = ssid_len;
+		memcpy(p0 + 143, ssid, ssid_len);
+		p0[175] = update ? 1u : 0u;
+		p0[176] = 12u;
+		memcpy(p0 + 177, rs, 12);
+		p0[461] = 20; /* max_tx_power */
 		rc = hal_send_wait(HAL_CONFIG_BSS_RSP, v0_total);
 		if (rc == 0) rc = hal_check_status();
 		if (rc == 0) {
-			printf("ONCLITE WIFI: CONFIG_BSS accepted genuine v0 (total=%u)\n", v0_total);
+			if (!update) {
+				bss_good_variant = (int)n_v1;
+				bss_good_vht = false;
+			}
+			printf("ONCLITE WIFI: CONFIG_BSS accepted genuine v0 (len=%u)\n", v0_total);
 		} else {
-			printf("ONCLITE WIFI: CONFIG_BSS genuine v0 (total=%u) failed rc=%d\n", v0_total, rc);
+			printf("ONCLITE WIFI: CONFIG_BSS genuine v0 (len=%u) failed rc=%d\n", v0_total, rc);
 		}
 	}
 	if (rc == 0 && gw.hal_rsp_len >= 8u + 16u) {
@@ -1136,8 +1172,12 @@ hal_config_bss(const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
 		gw.bss_dpu_idx = gw.hal_buf[13];
 		gw.ucast_dpu_sign = gw.hal_buf[14];
 		gw.bss_sta_idx = gw.hal_buf[19];
-		printf("ONCLITE WIFI: CONFIG_BSS(%s) OK bss=%u sta=%u dpu=%u sig=%u\n",
+		printf("ONCLITE WIFI: CONFIG_BSS(%s) OK bss=%u sta=%u dpu=%u sig=%u hex:",
 		    update ? "upd" : "add", gw.bss_idx, gw.bss_sta_idx, gw.bss_dpu_idx, gw.ucast_dpu_sign);
+		for (size_t i = 0; i < gw.hal_rsp_len && i < 32u; i++) {
+			printf(" %02x", gw.hal_buf[i]);
+		}
+		printf("\n");
 	}
 	lck_mtx_unlock(&wifi_hal_lock);
 	return rc;
@@ -1148,16 +1188,23 @@ hal_config_sta(const uint8_t bssid[6], uint16_t aid, uint32_t enc_type)
 {
 	lck_mtx_lock(&wifi_hal_lock);
 	uint32_t total = 8u + (uint32_t)sizeof(struct hal_config_sta_params_v1);
+	bool use_vht = bss_good_vht;
+	uint16_t ver = use_vht ? HAL_MSG_VER1 : HAL_MSG_VER0;
+	uint32_t send_len = use_vht ? total : (total - WCN36XX_DIFF_STA_V1_NOVHT); /* 114 B non-3680 */
 	bzero(gw.hal_buf, total);
-	hal_init_hdr(gw.hal_buf, HAL_CONFIG_STA_REQ, HAL_MSG_VER1, total);
+	hal_init_hdr(gw.hal_buf, HAL_CONFIG_STA_REQ, ver, send_len);
 	struct hal_config_sta_params_v1 *s = (struct hal_config_sta_params_v1 *)(gw.hal_buf + 8);
-	fill_sta_params_v1(s, bssid, aid, false, enc_type);
-	int rc = hal_send_wait(HAL_CONFIG_STA_RSP, total);
+	/* Mainline STA mode: type=0 (self), mac=gw.mac, bssid=AP, sta_index=self_sta_idx, bssid_index=bss_idx */
+	fill_sta_params_v1(s, bssid, aid, false, enc_type, use_vht);
+	int rc = hal_send_wait(HAL_CONFIG_STA_RSP, send_len);
 	if (rc == 0) rc = hal_check_status();
 	if (rc == 0 && gw.hal_rsp_len >= 20u) {
+		/* Keep bss_sta_idx & bss_dpu_idx from CONFIG_BSS_RSP; mainline takes only uc_ucast_sig here */
 		gw.ucast_dpu_sign = gw.hal_buf[17];
-		printf("ONCLITE WIFI: CONFIG_STA OK sta=%u dpu=%u sig=%u\n",
-		    gw.hal_buf[12], gw.hal_buf[14], gw.ucast_dpu_sign);
+		printf("ONCLITE WIFI: CONFIG_STA OK sta=%u bss_sta=%u dpu=%u sig=%u\n",
+		    gw.hal_buf[12], gw.bss_sta_idx, gw.hal_buf[14], gw.ucast_dpu_sign);
+	} else {
+		printf("ONCLITE WIFI: CONFIG_STA failed rc=%d (ver=%u len=%u)\n", rc, ver, send_len);
 	}
 	lck_mtx_unlock(&wifi_hal_lock);
 	return rc;
@@ -1550,14 +1597,28 @@ rx_eapol(const uint8_t *eth, size_t elen)
 		}
 		send_eapol(0x030au, NULL, NULL, 0);
 		delay_for_interval(5, NSEC_PER_MSEC);
-		hal_set_stakey(HAL_ED_CCMP, 0u, gw.j_ptk + 32, 16u);
+		/* Mainline wcn36xx_set_key: reconfigure BSS & STA with CCMP before installing PTK */
+		bool is_5g = gw.j_freq >= 4000u;
+		(void)hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
+		    gw.j_bintval, gw.j_dtim, true, is_5g, HAL_ED_CCMP);
+		(void)hal_config_sta(gw.j_bssid, gw.j_aid, HAL_ED_CCMP);
+		int krc1 = hal_set_stakey(HAL_ED_CCMP, 0u, gw.j_ptk + 32, 16u);
+		int krc2 = 0;
 		if (gtk_len != 0u) {
-			hal_set_bsskey(gw.j_group_cipher == 2u ? HAL_ED_TKIP : HAL_ED_CCMP,
+			if (gw.j_group_cipher == 2u && gtk_len == 32u) {
+				/* HW expects TK(16)+RX_MIC(8)+TX_MIC(8) */
+				uint8_t tmp[8];
+				memcpy(tmp, gtk + 16, 8);
+				memcpy(gtk + 16, gtk + 24, 8);
+				memcpy(gtk + 24, tmp, 8);
+			}
+			krc2 = hal_set_bsskey(gw.j_group_cipher == 2u ? HAL_ED_TKIP : HAL_ED_CCMP,
 			    gtk_idx, gtk, gtk_len);
 		}
 		bzero(gtk, sizeof(gtk));
 		gw.j_ptk_set = true;
-		printf("ONCLITE WIFI: *** WPA2-PSK keys installed (GTK=%s) ***\n", gtk_len ? "yes" : "no");
+		printf("ONCLITE WIFI: *** WPA2-PSK keys installed (PTK rc=%d GTK=%s rc=%d) ***\n",
+		    krc1, gtk_len ? "yes" : "no", krc2);
 		join_finish(0);
 	}
 }
@@ -1677,6 +1738,7 @@ rx_mgmt(const uint8_t *f, uint32_t flen, uint16_t freq, int16_t rssi)
 	if (memcmp(f + 16, gw.j_bssid, 6) != 0) return;
 	if (sub == 11u && gw.state == S_AUTH && flen >= 30u) { /* Auth */
 		uint16_t status = (uint16_t)(f[28] | (f[29] << 8));
+		printf("ONCLITE WIFI: auth resp status=%u\n", status);
 		if (status != 0u) {
 			join_finish(EACCES);
 			return;
@@ -1688,6 +1750,7 @@ rx_mgmt(const uint8_t *f, uint32_t flen, uint16_t freq, int16_t rssi)
 	if (sub == 1u && gw.state == S_ASSOC && flen >= 30u) { /* Assoc Resp */
 		uint16_t status = (uint16_t)(f[26] | (f[27] << 8));
 		if (status != 0u) {
+			printf("ONCLITE WIFI: assoc resp rejected status=%u\n", status);
 			join_finish(EACCES);
 			return;
 		}
@@ -1695,8 +1758,8 @@ rx_mgmt(const uint8_t *f, uint32_t flen, uint16_t freq, int16_t rssi)
 		bool is_5g = gw.j_freq >= 4000u;
 		hal_set_link_st(gw.j_bssid, HAL_LINK_POSTASSOC);
 		hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
-		    gw.j_bintval, gw.j_dtim, true, is_5g);
-		hal_config_sta(gw.j_bssid, gw.j_aid, gw.j_rsn ? HAL_ED_CCMP : HAL_ED_NONE);
+		    gw.j_bintval, gw.j_dtim, true, is_5g, HAL_ED_NONE);
+		hal_config_sta(gw.j_bssid, gw.j_aid, HAL_ED_NONE);
 		if (gw.j_rsn) {
 			gw.state = S_4WAY;
 			gw.j_msg1s = 0;
@@ -1804,11 +1867,15 @@ wifi_poll_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		if (src & DXE_INT_CH0_TX_L) {
 			wcn_wr32(gw.dxe_va, DXE_INT_CLR, DXE_INT_CH0_TX_L);
+			wcn_wr32(gw.dxe_va, DXE_INT_ED_CLR, DXE_INT_CH0_TX_L);
 			wcn_wr32(gw.dxe_va, DXE_INT_DONE_CLR, DXE_INT_CH0_TX_L);
+			wcn_wr32(gw.dxe_va, DXE_INT_ERR_CLR, DXE_INT_CH0_TX_L);
 		}
 		if (src & DXE_INT_CH4_TX_H) {
 			wcn_wr32(gw.dxe_va, DXE_INT_CLR, DXE_INT_CH4_TX_H);
+			wcn_wr32(gw.dxe_va, DXE_INT_ED_CLR, DXE_INT_CH4_TX_H);
 			wcn_wr32(gw.dxe_va, DXE_INT_DONE_CLR, DXE_INT_CH4_TX_H);
+			wcn_wr32(gw.dxe_va, DXE_INT_ERR_CLR, DXE_INT_CH4_TX_H);
 		}
 		/* Drain asynchronous HAL indications when no HAL command holds the lock */
 		if (lck_mtx_try_lock(&wifi_hal_lock)) {
@@ -2041,7 +2108,7 @@ join_with_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, cons
 	onclite_logdump_panic_flush();
 	if (rc != 0) return rc;
 	rc = hal_config_bss(gw.j_bssid, gw.j_ssid, gw.j_ssid_len, gw.j_chan,
-	    gw.j_bintval, gw.j_dtim, false, is_5g);
+	    gw.j_bintval, gw.j_dtim, false, is_5g, HAL_ED_NONE);
 	printf("ONCLITE WIFI: hal_config_bss rc=%d (rsn=%d)\n", rc, gw.j_rsn);
 	onclite_logdump_panic_flush();
 	if (rc != 0) return rc;
